@@ -1,15 +1,15 @@
-# api/index.py — Terabox -> Telegram Bot
-# UI restored + Thumbnail/SS Preview | Direct API: terabox-dl-pink.vercel.app
+# api/index.py — Terabox -> Telegram Bot (teratrbox Original UI + xdownder TeraBox engine)
 import os
 import html
+import json
 import logging
 import re
 import secrets
 import time
 import asyncio
-from typing import Optional
+from typing import Optional, Any
 
-import requests
+from curl_cffi import requests as cffi_requests
 from fastapi import FastAPI, Request, Response
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.enums import ParseMode
@@ -24,24 +24,23 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================================================================
-# CONFIG (SOLVER_URL, TB_BASE, TS_SITEKEY বাদ)
+# CONFIG
 # ================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-TB_API_URL = "https://terabox-dl-pink.vercel.app/api"
-TB_API_KEY = "7354"
-
 if not all([BOT_TOKEN, WEBHOOK_SECRET]):
     raise ValueError("Missing BOT_TOKEN or WEBHOOK_SECRET environment variable!")
 
-UA = (
-    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/137.0.0.0 Mobile Safari/537.36"
-)
+# xdownder.py থেকে নেওয়া ডিফল্ট ndus ফলব্যাক (ENV দিলে সেটা আগে ধরবে)
+DEFAULT_NDUS = "Yvl6bdSpeHuiuyUXTBP1GgMMiV0EZ_XLiGf95NU1"
 
-COOLDOWN = 5.0
-CHUNK = 5
+TB_DOMAINS = [
+    "dm.terabox.app",
+    "www.terabox.app",
+    "www.1024tera.com",
+    "www.terabox.com",
+]
 
 TB_HOSTS = (
     "terabox.com", "terabox.app", "terabox.link", "teraboxapp.com",
@@ -49,9 +48,13 @@ TB_HOSTS = (
     "freeterabox.com", "1024tera.com", "momerybox.com", "tibibox.com",
     "terabox.fun", "4funbox.co", "terasharelink.com", "gibibox.com",
     "teraboxshare.com", "teraboxlink.com", "terasharefile.com",
+    "dumbox.com", "terafileshare.com", "teraboxurl.com",
 )
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+
+COOLDOWN = 5.0
+CHUNK = 5
 
 LOG = logging.getLogger("terabot")
 LOG.setLevel(logging.INFO)
@@ -62,6 +65,269 @@ if not LOG.handlers:
 
 COOLDOWN_BY_UID: dict[int, float] = {}
 COPY_CACHE: dict[str, str] = {}
+
+# ================================================================
+# xdownder.py TeraBox Cookie + Parser Functions
+# ================================================================
+def parse_netscape_cookies(text: str) -> dict:
+    cookies = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            cookies[parts[5]] = parts[6]
+    return cookies
+
+def load_terabox_cookies() -> dict:
+    # 1) লোকাল cookies.txt (যদি থাকে)
+    for fname in ("cookies.txt", "terabox_cookies.txt"):
+        if os.path.exists(fname):
+            try:
+                with open(fname, "r", encoding="utf-8", errors="ignore") as f:
+                    c = parse_netscape_cookies(f.read())
+                    if c:
+                        return c
+            except Exception:
+                pass
+
+    # 2) ENV (TERABOX_COOKIES / COOKIE_JSON / NDUS)
+    raw = (
+        os.environ.get("TERABOX_COOKIES")
+        or os.environ.get("COOKIE_JSON")
+        or os.environ.get("NDUS")
+        or ""
+    ).strip()
+
+    if raw:
+        if raw.startswith("{"):
+            try:
+                d = json.loads(raw)
+                if isinstance(d, dict) and d:
+                    return d
+            except Exception:
+                pass
+        if "\t" in raw:
+            c = parse_netscape_cookies(raw)
+            if c:
+                return c
+        if "=" in raw:
+            c = {}
+            for part in raw.split(";"):
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    c[k.strip()] = v.strip()
+            if c:
+                return c
+        # শুধু ndus ভ্যালু দেওয়া থাকলে
+        return {"ndus": raw, "lang": "en", "PANWEB": "1"}
+
+    # 3) ডিফল্ট ফলব্যাক
+    return {"ndus": DEFAULT_NDUS, "lang": "en", "PANWEB": "1"}
+
+def extract_surl(url: str) -> tuple[Optional[str], Optional[str]]:
+    m = re.search(r"/s/([A-Za-z0-9_-]+)", url or "")
+    if not m:
+        return None, None
+    raw = m.group(1)
+    # TeraBox-এর /s/1XXXX লিংকে প্রথমে '1' থাকে; shorturl-এ সেটা বাদ দিতে হয়
+    stripped = raw[1:] if raw.startswith("1") and len(raw) > 1 else raw
+    return raw, stripped
+
+def extract_jstoken(html_text: str) -> Optional[str]:
+    if not html_text:
+        return None
+    patterns = [
+        r"jsToken%22%3A%22([^%]+)%22",
+        r'"jsToken"\s*:\s*"([^"]+)"',
+        r"jsToken\s*[:=]\s*['\"]([^'\"]+)['\"]",
+    ]
+    for pat in patterns:
+        m = re.search(pat, html_text)
+        if m:
+            return m.group(1)
+    return None
+
+def tera_resolve(share_url: str) -> dict:
+    cookies = load_terabox_cookies()
+    sess = cffi_requests.Session(impersonate="chrome120")
+    sess.cookies.update(cookies)
+
+    surl_full, surl_stripped = extract_surl(share_url)
+    if not surl_full:
+        raise RuntimeError("Invalid TeraBox share URL")
+
+    # Step 1: jsToken বের করা (৪টি ডোমেইন ফলব্যাক)
+    jstoken = None
+    working_host = None
+    for host in TB_DOMAINS:
+        try:
+            cand_surl = surl_stripped or surl_full
+            r = sess.get(f"https://{host}/sharing/link?surl={cand_surl}", timeout=30)
+            if r.status_code == 200 and len(r.text) > 500:
+                tok = extract_jstoken(r.text)
+                if tok:
+                    jstoken = tok
+                    working_host = host
+                    break
+        except Exception:
+            continue
+
+    if not jstoken:
+        for host in TB_DOMAINS:
+            try:
+                r = sess.get(f"https://{host}/s/{surl_full}", timeout=30)
+                if r.status_code == 200:
+                    tok = extract_jstoken(r.text)
+                    if tok:
+                        jstoken = tok
+                        working_host = host
+                        break
+            except Exception:
+                continue
+
+    if not jstoken:
+        raise RuntimeError("jsToken extraction failed (Cookie expired or blocked)")
+
+    # Step 2: /share/list
+    api_host = "dm.terabox.app"
+
+    def call_list(shorturl_val: str) -> dict:
+        params = {
+            "shorturl": shorturl_val,
+            "root": "1",
+            "web": "1",
+            "app_id": "250528",
+            "channel": "dubox",
+            "clienttype": "0",
+            "jsToken": jstoken,
+            "ndut_fmt": cookies.get("ndut_fmt", ""),
+        }
+        resp = sess.get(f"https://{api_host}/share/list", params=params, timeout=30)
+        resp.raise_for_status()
+        return resp.json()
+
+    data = None
+    for cand in (surl_stripped, surl_full):
+        if not cand:
+            continue
+        try:
+            d = call_list(cand)
+            if d.get("errno") == 0:
+                data = d
+                break
+        except Exception:
+            continue
+
+    if not data:
+        raise RuntimeError("share/list failed (errno != 0)")
+
+    all_files: list[dict] = []
+    sign = data.get("sign")
+    timestamp = data.get("timestamp")
+
+    def collect(items: list):
+        for it in items or []:
+            if not isinstance(it, dict):
+                continue
+            if it.get("isdir") == 1 or it.get("category") == 6 or it.get("is_dir"):
+                dir_path = it.get("path")
+                if not dir_path:
+                    continue
+                try:
+                    p = {
+                        "shorturl": surl_stripped or surl_full,
+                        "dir": dir_path,
+                        "root": "0",
+                        "web": "1",
+                        "app_id": "250528",
+                        "channel": "dubox",
+                        "clienttype": "0",
+                        "jsToken": jstoken,
+                    }
+                    r = sess.get(f"https://{api_host}/share/list", params=p, timeout=30)
+                    sub = r.json()
+                    if sub.get("list"):
+                        collect(sub["list"])
+                except Exception:
+                    pass
+            else:
+                all_files.append(it)
+
+    collect(data.get("list") or [])
+
+    if not all_files:
+        raise RuntimeError("No files found inside share")
+
+    # Step 3: যেসব ফাইলে dlink নেই, তাদের জন্য /share/download
+    need_dl = [it for it in all_files if not it.get("dlink")]
+    if need_dl and sign and timestamp:
+        try:
+            fids = [str(it.get("fs_id")) for it in need_dl if it.get("fs_id")]
+            if fids:
+                dl_params = {
+                    "sign": sign,
+                    "timestamp": timestamp,
+                    "fidlist": json.dumps(fids),
+                    "web": "1",
+                    "app_id": "250528",
+                    "channel": "dubox",
+                    "clienttype": "0",
+                    "jsToken": jstoken,
+                }
+                r = sess.get(f"https://{api_host}/share/download", params=dl_params, timeout=30)
+                dl_res = r.json()
+                dl_map = {}
+                for x in (dl_res.get("list") or []):
+                    if isinstance(x, dict) and x.get("dlink"):
+                        dl_map[str(x.get("fs_id"))] = x["dlink"]
+                for it in need_dl:
+                    fid = str(it.get("fs_id"))
+                    if fid in dl_map:
+                        it["dlink"] = dl_map[fid]
+        except Exception as e:
+            LOG.warning("share/download failed: %s", e)
+
+    # Step 4: Telegram UI-র জন্য নরমালাইজ
+    normalized: list[dict] = []
+    for it in all_files:
+        name = (
+            it.get("server_filename")
+            or it.get("filename")
+            or it.get("name")
+            or "unknown"
+        )
+        size_text = format_size(it.get("size"))
+        dlink = it.get("dlink") or ""
+
+        thumbs = it.get("thumbs") or it.get("thumbnails") or {}
+        thumb = ""
+        if isinstance(thumbs, dict):
+            thumb = (
+                thumbs.get("url3")
+                or thumbs.get("url2")
+                or thumbs.get("url1")
+                or thumbs.get("icon")
+                or ""
+            )
+        if not thumb:
+            thumb = it.get("thumbnail") or ""
+
+        normalized.append({
+            "name": name,
+            "size": size_text,
+            "direct": dlink or "N/A",
+            "stream": dlink or "N/A",
+            "thumb": thumb,
+        })
+
+    return {
+        "title": data.get("title") or "",
+        "share_id": data.get("share_id") or "",
+        "uk": data.get("uk") or "",
+        "files": normalized,
+    }
 
 # ================================================================
 # Helpers
@@ -95,7 +361,9 @@ def _clip(s: str, n: int = 42) -> str:
     s = s or ""
     return s if len(s) <= n else s[: n - 3] + "…"
 
-def format_size(val) -> str:
+def format_size(val: Any) -> str:
+    if val is None:
+        return "?"
     if isinstance(val, dict):
         if val.get("text"):
             return str(val["text"])
@@ -114,139 +382,37 @@ def format_size(val) -> str:
                 return f"{b:.2f} {unit}"
             b /= 1024
         return f"{b:.2f} PB"
-    if val is not None and str(val).strip():
-        return str(val)
-    return "?"
-
-def format_duration(sec) -> str:
-    try:
-        sec = int(sec)
-        if sec <= 0:
-            return ""
-        h, rem = divmod(sec, 3600)
-        m, s = divmod(rem, 60)
-        if h:
-            return f"{h}:{m:02d}:{s:02d}"
-        return f"{m:02d}:{s:02d}"
-    except Exception:
-        return ""
-
-def format_resolution(res) -> str:
-    if isinstance(res, dict):
-        w = res.get("width")
-        h = res.get("height")
-        if w and h:
-            return f"{w}x{h}"
-    return ""
+    s = str(val).strip()
+    return s if s else "?"
 
 # ================================================================
-# Exact Parser for terabox-dl-pink.vercel.app/api JSON
+# Wrapper for Bot
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
-    try:
-        r = requests.get(
-            TB_API_URL,
-            params={"url": share_url, "key": TB_API_KEY},
-            headers={"User-Agent": UA, "Accept": "application/json"},
-            timeout=60,
-        )
-        r.raise_for_status()
-        data = r.json()
-    except Exception as e:
-        raise RuntimeError(f"API request failed: {e}") from e
-
-    if not isinstance(data, dict):
-        raise RuntimeError("Invalid API response format")
-
-    if data.get("status") and str(data.get("status")).lower() != "success":
-        raise RuntimeError(data.get("message") or f"API status: {data.get('status')}")
-
-    root_dl = data.get("download") if isinstance(data.get("download"), dict) else {}
-    root_file = data.get("file") if isinstance(data.get("file"), dict) else {}
-    root_thumbs = data.get("thumbnails") if isinstance(data.get("thumbnails"), dict) else {}
-
-    root_direct = root_dl.get("direct_url")
-    root_fast = root_dl.get("fast_download_url")
-    root_thumb = root_thumbs.get("large") or root_thumbs.get("medium") or root_thumbs.get("small")
-
-    files: list[dict] = []
-    raw_files = data.get("files")
-
-    if isinstance(raw_files, list) and raw_files:
-        for item in raw_files:
-            if not isinstance(item, dict):
-                continue
-
-            dld = item.get("download") if isinstance(item.get("download"), dict) else root_dl
-            thumbs = item.get("thumbnails") if isinstance(item.get("thumbnails"), dict) else root_thumbs
-
-            name = (
-                item.get("name")
-                or root_file.get("name")
-                or data.get("title")
-                or "unknown"
-            )
-            size = format_size(item.get("size") or data.get("total_size") or root_file.get("size"))
-            duration = format_duration(item.get("duration") or root_file.get("duration"))
-            resolution = format_resolution(item.get("resolution") or root_file.get("resolution"))
-
-            # 🔵 Download: fast_download_url (forces proxy download) fallback direct_url
-            dl = dld.get("fast_download_url") or dld.get("direct_url") or root_fast or root_direct
-            # 🔴 Stream: direct_url fallback fast_download_url
-            st = dld.get("direct_url") or dld.get("fast_download_url") or root_direct or root_fast
-            # 🖼️ Thumbnail / SS
-            thumb = thumbs.get("large") or thumbs.get("medium") or thumbs.get("small") or root_thumb
-
-            files.append({
-                "name": name,
-                "size": size,
-                "duration": duration,
-                "resolution": resolution,
-                "direct": dl or "N/A",
-                "stream": st or dl or "N/A",
-                "thumb": thumb or "",
-            })
-    else:
-        # Single file fallback
-        name = root_file.get("name") or data.get("title") or "unknown"
-        size = format_size(data.get("total_size") or root_file.get("size"))
-        duration = format_duration(root_file.get("duration"))
-        resolution = format_resolution(root_file.get("resolution"))
-        dl = root_fast or root_direct
-        st = root_direct or root_fast
-        if dl or st:
-            files.append({
-                "name": name,
-                "size": size,
-                "duration": duration,
-                "resolution": resolution,
-                "direct": dl or st or "N/A",
-                "stream": st or dl or "N/A",
-                "thumb": root_thumb or "",
-            })
-
+    res = tera_resolve(share_url)
+    files = res.get("files") or []
     if not files:
-        raise RuntimeError("No download/stream link found in API response")
-
+        raise RuntimeError("No files found")
     return files
 
 # ================================================================
-# Render UI (Original Style + SS Thumbnail)
+# Original teratrbox UI Render
 # ================================================================
 def build_meta_line(f: dict) -> str:
     parts = []
     if f.get("size") and f["size"] != "?":
         parts.append(str(f["size"]))
     if f.get("duration"):
-        parts.append(f['duration'])
+        parts.append(str(f["duration"]))
     if f.get("resolution"):
-        parts.append(f['resolution'])
+        parts.append(str(f["resolution"]))
     return " · ".join(parts) if parts else "?"
 
 def render_single_file_card(f: dict, index: int, total: int) -> tuple[str, InlineKeyboardMarkup]:
     name = f.get("name") or "unknown"
     dl = f.get("direct") or ""
     st = f.get("stream") or ""
+    meta = build_meta_line(f)
 
     chips = []
     if dl and dl != "N/A":
@@ -254,8 +420,6 @@ def render_single_file_card(f: dict, index: int, total: int) -> tuple[str, Inlin
     if st and st != "N/A":
         chips.append("🔴 Stream")
     chip_line = " · ".join(chips) if chips else "No links"
-
-    meta = build_meta_line(f)
 
     lines = [
         "🔥 <b>T E R A B O X - B O T</b> 🔥",
@@ -360,7 +524,7 @@ HELP_TEXT = (
     "2️⃣ Paste it here in the chat.\n"
     "3️⃣ Wait for extraction...\n"
     "4️⃣ Use 🔵 <b>Download</b> or 🔴 <b>Stream</b> buttons.\n\n"
-    "⚠️ <i>Note: Links are session-bound and expire in ~8h.</i>"
+    "⚠️ <i>Note: Links are session-bound and may expire after a few hours.</i>"
 )
 
 @router.message(CommandStart())
@@ -470,7 +634,7 @@ async def on_text(msg: Message):
             await status.edit_text(
                 "❌ <b>Extraction Failed</b>\n\n"
                 f"<blockquote><code>{html.escape(str(e))[:500]}</code></blockquote>\n\n"
-                "🔁 <i>Link expired / private / API error</i>",
+                "🔁 <i>Link expired / private / Cookie error</i>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -486,8 +650,6 @@ async def on_text(msg: Message):
         pass
 
     total = len(files)
-
-    # 🖼️ Single file or per-file photo card with SS (Thumbnail) if available
     if total == 1:
         f = files[0]
         caption, kb = render_single_file_card(f, 1, total)
@@ -495,28 +657,14 @@ async def on_text(msg: Message):
         sent = False
         if thumb:
             try:
-                await msg.answer_photo(
-                    photo=thumb,
-                    caption=caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=kb,
-                )
+                await msg.answer_photo(photo=thumb, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
                 sent = True
             except Exception as e:
                 LOG.warning("send_photo failed: %s", e)
         if not sent:
-            try:
-                await msg.answer(
-                    caption,
-                    parse_mode=ParseMode.HTML,
-                    reply_markup=kb,
-                    disable_web_page_preview=True,
-                )
-            except Exception as e:
-                LOG.exception("send failed: %s", e)
+            await msg.answer(caption, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
         return
 
-    # Folder / multiple files: try photo card per file (up to 10), else chunk text
     if total <= 10:
         for idx, f in enumerate(files, start=1):
             caption, kb = render_single_file_card(f, idx, total)
@@ -524,42 +672,18 @@ async def on_text(msg: Message):
             sent = False
             if thumb:
                 try:
-                    await msg.answer_photo(
-                        photo=thumb,
-                        caption=caption,
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=kb,
-                    )
+                    await msg.answer_photo(photo=thumb, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
                     sent = True
                 except Exception as e:
                     LOG.warning("send_photo failed: %s", e)
             if not sent:
-                try:
-                    await msg.answer(
-                        caption,
-                        parse_mode=ParseMode.HTML,
-                        reply_markup=kb,
-                        disable_web_page_preview=True,
-                    )
-                except Exception as e:
-                    LOG.exception("send failed: %s", e)
-                    break
+                await msg.answer(caption, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
         return
 
-    # Large folder -> chunked text
     for start in range(0, total, CHUNK):
         chunk = files[start:start + CHUNK]
         text, kb = render_chunk(chunk, start, total)
-        try:
-            await msg.answer(
-                text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=kb,
-                disable_web_page_preview=True,
-            )
-        except Exception as e:
-            LOG.exception("send failed: %s", e)
-            break
+        await msg.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
 
 # ================================================================
 # FastAPI
@@ -569,7 +693,7 @@ app = FastAPI()
 @app.get("/")
 async def root():
     return {
-        "service": "terabox-bot",
+        "service": "terabox-bot (xdownder engine)",
         "status": "ok",
         "webhook": "/api/webhook",
         "test": "/api/test?url=...",
