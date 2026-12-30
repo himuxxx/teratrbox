@@ -1,5 +1,5 @@
 # api/index.py — Terabox -> Telegram Bot
-# UI 100% original | Exact parser for terabox-dl-pink API
+# UI restored + Thumbnail/SS Preview | Direct API: terabox-dl-pink.vercel.app
 import os
 import html
 import logging
@@ -118,6 +118,27 @@ def format_size(val) -> str:
         return str(val)
     return "?"
 
+def format_duration(sec) -> str:
+    try:
+        sec = int(sec)
+        if sec <= 0:
+            return ""
+        h, rem = divmod(sec, 3600)
+        m, s = divmod(rem, 60)
+        if h:
+            return f"{h}:{m:02d}:{s:02d}"
+        return f"{m:02d}:{s:02d}"
+    except Exception:
+        return ""
+
+def format_resolution(res) -> str:
+    if isinstance(res, dict):
+        w = res.get("width")
+        h = res.get("height")
+        if w and h:
+            return f"{w}x{h}"
+    return ""
+
 # ================================================================
 # Exact Parser for terabox-dl-pink.vercel.app/api JSON
 # ================================================================
@@ -140,18 +161,13 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     if data.get("status") and str(data.get("status")).lower() != "success":
         raise RuntimeError(data.get("message") or f"API status: {data.get('status')}")
 
-    dl_obj = data.get("download") if isinstance(data.get("download"), dict) else {}
+    root_dl = data.get("download") if isinstance(data.get("download"), dict) else {}
+    root_file = data.get("file") if isinstance(data.get("file"), dict) else {}
+    root_thumbs = data.get("thumbnails") if isinstance(data.get("thumbnails"), dict) else {}
 
-    root_direct = (
-        dl_obj.get("fast_download_url")
-        or dl_obj.get("direct_url")
-        or dl_obj.get("url")
-    )
-    root_stream = (
-        dl_obj.get("url")
-        or dl_obj.get("direct_url")
-        or dl_obj.get("fast_download_url")
-    )
+    root_direct = root_dl.get("direct_url")
+    root_fast = root_dl.get("fast_download_url")
+    root_thumb = root_thumbs.get("large") or root_thumbs.get("medium") or root_thumbs.get("small")
 
     files: list[dict] = []
     raw_files = data.get("files")
@@ -160,43 +176,53 @@ def fetch_share_meta(share_url: str) -> list[dict]:
         for item in raw_files:
             if not isinstance(item, dict):
                 continue
+
+            dld = item.get("download") if isinstance(item.get("download"), dict) else root_dl
+            thumbs = item.get("thumbnails") if isinstance(item.get("thumbnails"), dict) else root_thumbs
+
             name = (
-                item.get("filename")
-                or item.get("name")
+                item.get("name")
+                or root_file.get("name")
                 or data.get("title")
                 or "unknown"
             )
-            size = format_size(item.get("size") or data.get("total_size"))
-            dl = (
-                item.get("download_url")
-                or item.get("direct_url")
-                or item.get("direct_link")
-                or root_direct
-            )
-            st = (
-                item.get("stream_url")
-                or item.get("streaming_url")
-                or root_stream
-                or dl
-            )
+            size = format_size(item.get("size") or data.get("total_size") or root_file.get("size"))
+            duration = format_duration(item.get("duration") or root_file.get("duration"))
+            resolution = format_resolution(item.get("resolution") or root_file.get("resolution"))
+
+            # 🔵 Download: fast_download_url (forces proxy download) fallback direct_url
+            dl = dld.get("fast_download_url") or dld.get("direct_url") or root_fast or root_direct
+            # 🔴 Stream: direct_url fallback fast_download_url
+            st = dld.get("direct_url") or dld.get("fast_download_url") or root_direct or root_fast
+            # 🖼️ Thumbnail / SS
+            thumb = thumbs.get("large") or thumbs.get("medium") or thumbs.get("small") or root_thumb
+
             files.append({
                 "name": name,
                 "size": size,
+                "duration": duration,
+                "resolution": resolution,
                 "direct": dl or "N/A",
                 "stream": st or dl or "N/A",
+                "thumb": thumb or "",
             })
     else:
-        # Single file root response fallback
-        name = data.get("title") or data.get("filename") or "unknown"
-        size = format_size(data.get("total_size") or data.get("size"))
-        dl = root_direct
-        st = root_stream or dl
+        # Single file fallback
+        name = root_file.get("name") or data.get("title") or "unknown"
+        size = format_size(data.get("total_size") or root_file.get("size"))
+        duration = format_duration(root_file.get("duration"))
+        resolution = format_resolution(root_file.get("resolution"))
+        dl = root_fast or root_direct
+        st = root_direct or root_fast
         if dl or st:
             files.append({
                 "name": name,
                 "size": size,
+                "duration": duration,
+                "resolution": resolution,
                 "direct": dl or st or "N/A",
                 "stream": st or dl or "N/A",
+                "thumb": root_thumb or "",
             })
 
     if not files:
@@ -205,8 +231,68 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     return files
 
 # ================================================================
-# Render UI (Original Style)
+# Render UI (Original Style + SS Thumbnail)
 # ================================================================
+def build_meta_line(f: dict) -> str:
+    parts = []
+    if f.get("size") and f["size"] != "?":
+        parts.append(str(f["size"]))
+    if f.get("duration"):
+        parts.append(f['duration'])
+    if f.get("resolution"):
+        parts.append(f['resolution'])
+    return " · ".join(parts) if parts else "?"
+
+def render_single_file_card(f: dict, index: int, total: int) -> tuple[str, InlineKeyboardMarkup]:
+    name = f.get("name") or "unknown"
+    dl = f.get("direct") or ""
+    st = f.get("stream") or ""
+
+    chips = []
+    if dl and dl != "N/A":
+        chips.append("🔵 Download")
+    if st and st != "N/A":
+        chips.append("🔴 Stream")
+    chip_line = " · ".join(chips) if chips else "No links"
+
+    meta = build_meta_line(f)
+
+    lines = [
+        "🔥 <b>T E R A B O X - B O T</b> 🔥",
+        "",
+        f"{file_icon(name)} <b>{html.escape(_clip(name, 48))}</b>",
+        f"<blockquote>📦 {html.escape(meta)}\n{chip_line}</blockquote>",
+        "",
+        f"<blockquote>📁 Total: {total} file{'s' if total != 1 else ''} · Page {index}/{total}</blockquote>",
+    ]
+
+    kb = InlineKeyboardBuilder()
+    row1 = []
+    if dl and dl != "N/A":
+        row1.append(InlineKeyboardButton(text="🔵 Download", url=dl))
+    if st and st != "N/A":
+        row1.append(InlineKeyboardButton(text="🔴 Stream", url=st))
+    if row1:
+        kb.row(*row1)
+
+    row2 = []
+    if dl and dl != "N/A":
+        tok = secrets.token_hex(6)
+        COPY_CACHE[tok] = dl
+        row2.append(InlineKeyboardButton(text="📋 Copy DL", callback_data=f"copy:{tok}"))
+    if st and st != "N/A":
+        tok = secrets.token_hex(6)
+        COPY_CACHE[tok] = st
+        row2.append(InlineKeyboardButton(text="📋 Copy Stream", callback_data=f"copy:{tok}"))
+    if row2:
+        kb.row(*row2)
+
+    if len(COPY_CACHE) > 1000:
+        for k in list(COPY_CACHE.keys())[:200]:
+            COPY_CACHE.pop(k, None)
+
+    return "\n".join(lines), kb.as_markup()
+
 def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
     pages = max(1, (total + CHUNK - 1) // CHUNK)
     page = offset // CHUNK + 1
@@ -216,9 +302,9 @@ def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
 
     for f in chunk:
         name = f.get("name") or "unknown"
-        size = f.get("size") or "?"
         dl = f.get("direct") or ""
         st = f.get("stream") or ""
+        meta = build_meta_line(f)
 
         chips = []
         if dl and dl != "N/A":
@@ -228,7 +314,7 @@ def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
         chip_line = " · ".join(chips) if chips else "No links"
 
         lines.append(f"{file_icon(name)} <b>{html.escape(_clip(name, 42))}</b>")
-        lines.append(f"   <i>{html.escape(str(size))}</i> · {chip_line}")
+        lines.append(f"   <i>{html.escape(meta)}</i> · {chip_line}")
         lines.append("")
 
         row1 = []
@@ -274,7 +360,7 @@ HELP_TEXT = (
     "2️⃣ Paste it here in the chat.\n"
     "3️⃣ Wait for extraction...\n"
     "4️⃣ Use 🔵 <b>Download</b> or 🔴 <b>Stream</b> buttons.\n\n"
-    "⚠️ <i>Note: Links are session-bound and may expire after a few hours.</i>"
+    "⚠️ <i>Note: Links are session-bound and expire in ~8h.</i>"
 )
 
 @router.message(CommandStart())
@@ -400,6 +486,67 @@ async def on_text(msg: Message):
         pass
 
     total = len(files)
+
+    # 🖼️ Single file or per-file photo card with SS (Thumbnail) if available
+    if total == 1:
+        f = files[0]
+        caption, kb = render_single_file_card(f, 1, total)
+        thumb = f.get("thumb")
+        sent = False
+        if thumb:
+            try:
+                await msg.answer_photo(
+                    photo=thumb,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
+                sent = True
+            except Exception as e:
+                LOG.warning("send_photo failed: %s", e)
+        if not sent:
+            try:
+                await msg.answer(
+                    caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception as e:
+                LOG.exception("send failed: %s", e)
+        return
+
+    # Folder / multiple files: try photo card per file (up to 10), else chunk text
+    if total <= 10:
+        for idx, f in enumerate(files, start=1):
+            caption, kb = render_single_file_card(f, idx, total)
+            thumb = f.get("thumb")
+            sent = False
+            if thumb:
+                try:
+                    await msg.answer_photo(
+                        photo=thumb,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                    )
+                    sent = True
+                except Exception as e:
+                    LOG.warning("send_photo failed: %s", e)
+            if not sent:
+                try:
+                    await msg.answer(
+                        caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                        disable_web_page_preview=True,
+                    )
+                except Exception as e:
+                    LOG.exception("send failed: %s", e)
+                    break
+        return
+
+    # Large folder -> chunked text
     for start in range(0, total, CHUNK):
         chunk = files[start:start + CHUNK]
         text, kb = render_chunk(chunk, start, total)
