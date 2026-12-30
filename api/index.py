@@ -1,4 +1,4 @@
-# api/index.py — Terabox -> Telegram Bot (teratrbox Original UI + xdownder TeraBox engine)
+# api/index.py — Terabox -> Telegram Bot (teratrbox UI + xdownder TeraBox engine + full Cookie)
 import os
 import html
 import json
@@ -7,6 +7,7 @@ import re
 import secrets
 import time
 import asyncio
+from urllib.parse import unquote
 from typing import Optional, Any
 
 from curl_cffi import requests as cffi_requests
@@ -32,8 +33,16 @@ WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 if not all([BOT_TOKEN, WEBHOOK_SECRET]):
     raise ValueError("Missing BOT_TOKEN or WEBHOOK_SECRET environment variable!")
 
-# xdownder.py থেকে নেওয়া ডিফল্ট ndus ফলব্যাক (ENV দিলে সেটা আগে ধরবে)
-DEFAULT_NDUS = "Yvl6bdSpeHuiuyUXTBP1GgMMiV0EZ_XLiGf95NU1"
+# আপনার আগের সম্পূর্ণ Cookie (ENV দিলে ENV আগে ধরবে)
+DEFAULT_COOKIES = {
+    "browserid": "nEWPWYAAaRgmAV3XQg6NhSkpjdBTd8nyH55fd79m07nmTZieUuMz7SmONiY=",
+    "lang": "en",
+    "ri": "dm",
+    "ndus": "Yvl6bdSpeHuiuyUXTBP1GgMMiV0EZ_XLiGf95NU1",
+    "csrfToken": "ftaUuxf7CiSQiC5tOOv8Uunb",
+    "PANWEB": "1",
+    "ndut_fmt": "EEBA0891B2CA9AA48405BFCC19485B79FB89CDAB0BC75E6C45E6B6F8F09FF353",
+}
 
 TB_DOMAINS = [
     "dm.terabox.app",
@@ -55,6 +64,7 @@ URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 
 COOLDOWN = 5.0
 CHUNK = 5
+REQ_TIMEOUT = 10  # Vercel 60s টাইমআউট এড়াতে ১০ সেকেন্ড
 
 LOG = logging.getLogger("terabot")
 LOG.setLevel(logging.INFO)
@@ -67,7 +77,7 @@ COOLDOWN_BY_UID: dict[int, float] = {}
 COPY_CACHE: dict[str, str] = {}
 
 # ================================================================
-# xdownder.py TeraBox Cookie + Parser Functions
+# Cookie Loader + TeraBox Engine
 # ================================================================
 def parse_netscape_cookies(text: str) -> dict:
     cookies = {}
@@ -81,18 +91,21 @@ def parse_netscape_cookies(text: str) -> dict:
     return cookies
 
 def load_terabox_cookies() -> dict:
-    # 1) লোকাল cookies.txt (যদি থাকে)
+    cookies = dict(DEFAULT_COOKIES)
+
+    # 1) cookies.txt থাকলে
     for fname in ("cookies.txt", "terabox_cookies.txt"):
         if os.path.exists(fname):
             try:
                 with open(fname, "r", encoding="utf-8", errors="ignore") as f:
                     c = parse_netscape_cookies(f.read())
                     if c:
-                        return c
+                        cookies.update(c)
+                        return cookies
             except Exception:
                 pass
 
-    # 2) ENV (TERABOX_COOKIES / COOKIE_JSON / NDUS)
+    # 2) ENV override
     raw = (
         os.environ.get("TERABOX_COOKIES")
         or os.environ.get("COOKIE_JSON")
@@ -104,14 +117,16 @@ def load_terabox_cookies() -> dict:
         if raw.startswith("{"):
             try:
                 d = json.loads(raw)
-                if isinstance(d, dict) and d:
-                    return d
+                if isinstance(d, dict):
+                    cookies.update(d)
+                    return cookies
             except Exception:
                 pass
         if "\t" in raw:
             c = parse_netscape_cookies(raw)
             if c:
-                return c
+                cookies.update(c)
+                return cookies
         if "=" in raw:
             c = {}
             for part in raw.split(";"):
@@ -119,34 +134,44 @@ def load_terabox_cookies() -> dict:
                     k, v = part.split("=", 1)
                     c[k.strip()] = v.strip()
             if c:
-                return c
-        # শুধু ndus ভ্যালু দেওয়া থাকলে
-        return {"ndus": raw, "lang": "en", "PANWEB": "1"}
+                cookies.update(c)
+                return cookies
+        # শুধু ndus ভ্যালু হলে
+        cookies["ndus"] = raw
 
-    # 3) ডিফল্ট ফলব্যাক
-    return {"ndus": DEFAULT_NDUS, "lang": "en", "PANWEB": "1"}
+    return cookies
 
 def extract_surl(url: str) -> tuple[Optional[str], Optional[str]]:
     m = re.search(r"/s/([A-Za-z0-9_-]+)", url or "")
     if not m:
         return None, None
     raw = m.group(1)
-    # TeraBox-এর /s/1XXXX লিংকে প্রথমে '1' থাকে; shorturl-এ সেটা বাদ দিতে হয়
     stripped = raw[1:] if raw.startswith("1") and len(raw) > 1 else raw
     return raw, stripped
 
 def extract_jstoken(html_text: str) -> Optional[str]:
     if not html_text:
         return None
+    txt = html_text
+    txt_unq = unquote(txt)
+
     patterns = [
         r"jsToken%22%3A%22([^%]+)%22",
         r'"jsToken"\s*:\s*"([^"]+)"',
         r"jsToken\s*[:=]\s*['\"]([^'\"]+)['\"]",
+        r"jsToken%22%3A%22([^%]+)%22",
+        r"jsToken\\x22%3A\\x22([^%]+)",
+        r"jsToken%2522%253A%2522([^%]+)%2522",
+        r"'jsToken'\s*:\s*'([^']+)'",
+        r'jsToken&#34;:&#34;([^&]+)&#34;',
     ]
     for pat in patterns:
-        m = re.search(pat, html_text)
+        m = re.search(pat, txt_unq)
         if m:
-            return m.group(1)
+            return unquote(m.group(1))
+        m = re.search(pat, txt)
+        if m:
+            return unquote(m.group(1))
     return None
 
 def tera_resolve(share_url: str) -> dict:
@@ -158,37 +183,53 @@ def tera_resolve(share_url: str) -> dict:
     if not surl_full:
         raise RuntimeError("Invalid TeraBox share URL")
 
-    # Step 1: jsToken বের করা (৪টি ডোমেইন ফলব্যাক)
+    base_headers = {
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Referer": "https://www.terabox.com/",
+        "Origin": "https://www.terabox.com",
+    }
+
     jstoken = None
-    working_host = None
+
+    # Step 1: jsToken বের করা (দ্রুত, কম টাইমআউট)
     for host in TB_DOMAINS:
+        cand_surl = surl_stripped or surl_full
         try:
-            cand_surl = surl_stripped or surl_full
-            r = sess.get(f"https://{host}/sharing/link?surl={cand_surl}", timeout=30)
-            if r.status_code == 200 and len(r.text) > 500:
+            r = sess.get(
+                f"https://{host}/sharing/link?surl={cand_surl}",
+                headers={**base_headers, "Referer": f"https://{host}/"},
+                timeout=REQ_TIMEOUT,
+            )
+            LOG.info("jsToken try %s status=%s len=%s", host, r.status_code, len(r.text or ""))
+            if r.status_code == 200:
                 tok = extract_jstoken(r.text)
                 if tok:
                     jstoken = tok
-                    working_host = host
                     break
-        except Exception:
+        except Exception as e:
+            LOG.warning("jsToken host %s failed: %s", host, e)
             continue
 
     if not jstoken:
-        for host in TB_DOMAINS:
+        # ফলব্যাক: সরাসরি /s/ লিংক
+        for host in TB_DOMAINS[:2]:
             try:
-                r = sess.get(f"https://{host}/s/{surl_full}", timeout=30)
+                r = sess.get(
+                    f"https://{host}/s/{surl_full}",
+                    headers={**base_headers, "Referer": f"https://{host}/"},
+                    timeout=REQ_TIMEOUT,
+                )
                 if r.status_code == 200:
                     tok = extract_jstoken(r.text)
                     if tok:
                         jstoken = tok
-                        working_host = host
                         break
             except Exception:
                 continue
 
     if not jstoken:
-        raise RuntimeError("jsToken extraction failed (Cookie expired or blocked)")
+        raise RuntimeError("jsToken extraction failed (Cookie expired or Vercel IP blocked)")
 
     # Step 2: /share/list
     api_host = "dm.terabox.app"
@@ -204,7 +245,12 @@ def tera_resolve(share_url: str) -> dict:
             "jsToken": jstoken,
             "ndut_fmt": cookies.get("ndut_fmt", ""),
         }
-        resp = sess.get(f"https://{api_host}/share/list", params=params, timeout=30)
+        resp = sess.get(
+            f"https://{api_host}/share/list",
+            params=params,
+            headers={**base_headers, "Referer": f"https://{api_host}/"},
+            timeout=REQ_TIMEOUT,
+        )
         resp.raise_for_status()
         return resp.json()
 
@@ -217,7 +263,8 @@ def tera_resolve(share_url: str) -> dict:
             if d.get("errno") == 0:
                 data = d
                 break
-        except Exception:
+        except Exception as e:
+            LOG.warning("share/list cand=%s err=%s", cand, e)
             continue
 
     if not data:
@@ -246,12 +293,17 @@ def tera_resolve(share_url: str) -> dict:
                         "clienttype": "0",
                         "jsToken": jstoken,
                     }
-                    r = sess.get(f"https://{api_host}/share/list", params=p, timeout=30)
+                    r = sess.get(
+                        f"https://{api_host}/share/list",
+                        params=p,
+                        headers=base_headers,
+                        timeout=REQ_TIMEOUT,
+                    )
                     sub = r.json()
                     if sub.get("list"):
                         collect(sub["list"])
-                except Exception:
-                    pass
+                except Exception as e:
+                    LOG.warning("dir list failed: %s", e)
             else:
                 all_files.append(it)
 
@@ -260,7 +312,7 @@ def tera_resolve(share_url: str) -> dict:
     if not all_files:
         raise RuntimeError("No files found inside share")
 
-    # Step 3: যেসব ফাইলে dlink নেই, তাদের জন্য /share/download
+    # Step 3: dlink না থাকলে /share/download
     need_dl = [it for it in all_files if not it.get("dlink")]
     if need_dl and sign and timestamp:
         try:
@@ -276,7 +328,12 @@ def tera_resolve(share_url: str) -> dict:
                     "clienttype": "0",
                     "jsToken": jstoken,
                 }
-                r = sess.get(f"https://{api_host}/share/download", params=dl_params, timeout=30)
+                r = sess.get(
+                    f"https://{api_host}/share/download",
+                    params=dl_params,
+                    headers=base_headers,
+                    timeout=REQ_TIMEOUT,
+                )
                 dl_res = r.json()
                 dl_map = {}
                 for x in (dl_res.get("list") or []):
@@ -289,7 +346,7 @@ def tera_resolve(share_url: str) -> dict:
         except Exception as e:
             LOG.warning("share/download failed: %s", e)
 
-    # Step 4: Telegram UI-র জন্য নরমালাইজ
+    # Step 4: Normalize
     normalized: list[dict] = []
     for it in all_files:
         name = (
@@ -386,7 +443,7 @@ def format_size(val: Any) -> str:
     return s if s else "?"
 
 # ================================================================
-# Wrapper for Bot
+# Wrapper
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
     res = tera_resolve(share_url)
@@ -396,7 +453,7 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     return files
 
 # ================================================================
-# Original teratrbox UI Render
+# UI Render (আগের মতোই)
 # ================================================================
 def build_meta_line(f: dict) -> str:
     parts = []
@@ -695,6 +752,7 @@ async def root():
     return {
         "service": "terabox-bot (xdownder engine)",
         "status": "ok",
+        "cookie_ndus_preview": DEFAULT_COOKIES["ndus"][:8] + "...",
         "webhook": "/api/webhook",
         "test": "/api/test?url=...",
     }
