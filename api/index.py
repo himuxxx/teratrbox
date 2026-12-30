@@ -1,5 +1,5 @@
 # api/index.py — Terabox -> Telegram Bot
-# UI 100% original restored | Direct API: terabox-dl-pink.vercel.app
+# UI restored | Direct API with robust parser
 import os
 import html
 import logging
@@ -24,7 +24,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================================================================
-# CONFIG (SOLVER_URL, TB_BASE, TS_SITEKEY বাদ দেওয়া হয়েছে)
+# CONFIG
 # ================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
@@ -96,7 +96,7 @@ def _clip(s: str, n: int = 42) -> str:
     return s if len(s) <= n else s[: n - 3] + "…"
 
 # ================================================================
-# Direct API Call
+# ROBUST Direct API Parser (supports many field names)
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
     try:
@@ -111,14 +111,30 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     except Exception as e:
         raise RuntimeError(f"API request failed: {e}") from e
 
-    if isinstance(data, dict) and data.get("ok") is False:
-        raise RuntimeError(data.get("error") or data.get("message") or "API error")
+    if isinstance(data, dict):
+        if data.get("ok") is False or data.get("success") is False:
+            err = data.get("error") or data.get("message") or "API error"
+            raise RuntimeError(str(err))
 
     files: list[dict] = []
 
+    # Find the list of file entries in various response shapes
     raw_list = None
     if isinstance(data, dict):
-        raw_list = data.get("list") or data.get("files") or data.get("data")
+        for key in ("list", "files", "data", "items", "result"):
+            val = data.get(key)
+            if isinstance(val, list) and val:
+                raw_list = val
+                break
+            if isinstance(val, dict):
+                # e.g. {data: {list: [...]}} or {data: {files: [...]}}
+                for subkey in ("list", "files", "items"):
+                    sub = val.get(subkey)
+                    if isinstance(sub, list) and sub:
+                        raw_list = sub
+                        break
+                if raw_list:
+                    break
     elif isinstance(data, list):
         raw_list = data
 
@@ -126,46 +142,96 @@ def fetch_share_meta(share_url: str) -> list[dict]:
         for item in raw_list:
             if not isinstance(item, dict):
                 continue
+            # Try many possible name keys
+            name = None
+            for nk in (
+                "server_filename", "filename", "file_name", "name",
+                "title", "file", "fileName"
+            ):
+                v = item.get(nk)
+                if v:
+                    name = str(v)
+                    break
+            # Try many possible size keys
+            size = None
+            for sk in (
+                "formatted_size", "size", "file_size", "filesize",
+                "human_size", "bytes_formatted"
+            ):
+                v = item.get(sk)
+                if v is not None and str(v).strip() != "":
+                    size = str(v)
+                    break
+            # Try many possible download link keys
+            dl = None
+            for dk in (
+                "direct_link", "download_url", "dlink", "url",
+                "downloadUrl", "download", "file_url", "dl_link",
+                "original_download_url", "original_url"
+            ):
+                v = item.get(dk)
+                if isinstance(v, str) and v.startswith("http"):
+                    dl = v
+                    break
+            # Try many possible stream link keys
+            st = None
+            for stk in (
+                "stream_url", "streaming_url", "play_url", "streamUrl",
+                "playUrl", "hls_url", "m3u8_url"
+            ):
+                v = item.get(stk)
+                if isinstance(v, str) and v.startswith("http"):
+                    st = v
+                    break
             files.append({
-                "name": (
-                    item.get("server_filename")
-                    or item.get("filename")
-                    or item.get("name")
-                    or "unknown"
-                ),
-                "size": (
-                    item.get("formatted_size")
-                    or item.get("size")
-                    or "?"
-                ),
-                "direct": (
-                    item.get("direct_link")
-                    or item.get("download_url")
-                    or item.get("dlink")
-                    or item.get("url")
-                    or "N/A"
-                ),
-                "stream": (
-                    item.get("stream_url")
-                    or item.get("streaming_url")
-                    or item.get("play_url")
-                    or "N/A"
-                ),
+                "name": name or "unknown",
+                "size": size or "?",
+                "direct": dl or "N/A",
+                "stream": st or "N/A",
             })
 
+    # Fallback: single file object at root
     if not files and isinstance(data, dict):
-        dl = data.get("download_url") or data.get("dlink") or data.get("direct_link") or data.get("url")
-        st = data.get("stream_url") or data.get("streaming_url") or data.get("play_url")
+        dl = None
+        for dk in (
+            "download_url", "dlink", "direct_link", "url",
+            "downloadUrl", "file_url", "original_download_url"
+        ):
+            v = data.get(dk)
+            if isinstance(v, str) and v.startswith("http"):
+                dl = v
+                break
+        st = None
+        for stk in (
+            "stream_url", "streaming_url", "play_url",
+            "streamUrl", "hls_url"
+        ):
+            v = data.get(stk)
+            if isinstance(v, str) and v.startswith("http"):
+                st = v
+                break
+        name = None
+        for nk in ("filename", "file_name", "name", "title"):
+            v = data.get(nk)
+            if v:
+                name = str(v)
+                break
+        size = None
+        for sk in ("size", "formatted_size", "file_size"):
+            v = data.get(sk)
+            if v is not None and str(v).strip() != "":
+                size = str(v)
+                break
         if dl or st:
             files.append({
-                "name": data.get("filename") or data.get("name") or "unknown",
-                "size": data.get("size") or data.get("formatted_size") or "?",
+                "name": name or "unknown",
+                "size": size or "?",
                 "direct": dl or "N/A",
                 "stream": st or "N/A",
             })
 
     if not files:
-        raise RuntimeError("No file metadata found from API")
+        raise RuntimeError("No file metadata found. API response may have an unknown structure.")
 
     return files
 
@@ -343,7 +409,6 @@ async def on_text(msg: Message):
     except Exception as e:
         stop_progress.set()
         progress_task.cancel()
-        # Error হলে cooldown রিসেট যাতে সাথে সাথে আবার চেষ্টা করা যায়
         COOLDOWN_BY_UID.pop(uid, None)
         LOG.exception("fetch failed")
         try:
