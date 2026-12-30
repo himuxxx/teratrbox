@@ -1,4 +1,4 @@
-# api/index.py — Terabox -> Telegram Bot (TeraVortex API + Hardcoded NDUS)
+# api/index.py — Terabox -> Telegram Bot (Teradlxy API + Original UI)
 import os
 import html
 import logging
@@ -28,10 +28,12 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-# সরাসরি এখানে NDUS বসানো হলো (ENV থাকলে সেটাকেও অগ্রাধিকার দেবে না, হার্ডকোডই চলবে)
-NDUS_COOKIE = "Yvl6bdSpeHuiuyUXTBP1GgMMiV0EZ_XLiGf95NU1"
+# আপনার নতুন Teradlxy ডিপ্লয় URL
+TB_API_URL = "https://teradlxy.vercel.app/api/resolve"
 
-TB_API_URL = "https://teravortex.vercel.app/api/resolve"
+# ঐচ্ছিক: Teradlxy সার্ভারে NDUS সেট থাকলে এটা লাগবে না,
+# তবুও ফলব্যাক হিসেবে ENV থেকে নেওয়া হচ্ছে
+NDUS_COOKIE = (os.environ.get("NDUS") or "").strip()
 
 if not all([BOT_TOKEN, WEBHOOK_SECRET]):
     raise ValueError("Missing BOT_TOKEN or WEBHOOK_SECRET environment variable!")
@@ -152,39 +154,38 @@ def first_http(val: Any) -> Optional[str]:
     return None
 
 # ================================================================
-# TeraVortex API Call (with Hardcoded NDUS cookie)
+# Teradlxy API Call
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
-    # কুকি সব ফরম্যাটে পাঠানো হচ্ছে যাতে API যেভাবেই চেক করুক ধরে ফেলে
-    payload: dict[str, Any] = {
-        "url": share_url,
-        "cookie": NDUS_COOKIE,
-        "ndus": NDUS_COOKIE,
-    }
-    params = {
-        "url": share_url,
-        "cookie": NDUS_COOKIE,
-        "ndus": NDUS_COOKIE,
-    }
+    payload: dict[str, Any] = {"url": share_url}
+    if NDUS_COOKIE:
+        payload["cookie"] = NDUS_COOKIE
+
     headers = {
         "User-Agent": UA,
         "Accept": "application/json",
         "Content-Type": "application/json",
-        "Cookie": f"ndus={NDUS_COOKIE}; lang=en",
     }
 
     try:
         r = requests.post(
             TB_API_URL,
             json=payload,
-            params=params,
             headers=headers,
-            timeout=60,
+            timeout=55,
         )
+        if r.status_code == 405:
+            # কিছু ফোর্কে শুধু GET সাপোর্ট করে
+            r = requests.get(
+                TB_API_URL,
+                params=payload,
+                headers=headers,
+                timeout=55,
+            )
         r.raise_for_status()
         data = r.json()
     except Exception as e:
-        raise RuntimeError(f"TeraVortex API request failed: {e}") from e
+        raise RuntimeError(f"Teradlxy API request failed: {e}") from e
 
     if not isinstance(data, dict):
         raise RuntimeError("Invalid API response format")
@@ -192,7 +193,6 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     if data.get("ok") is False or data.get("success") is False:
         raise RuntimeError(data.get("error") or data.get("message") or "API error")
 
-    # Locate files list or single file
     raw_list = None
     for key in ("files", "list", "items"):
         if isinstance(data.get(key), list) and data[key]:
@@ -215,24 +215,32 @@ def fetch_share_meta(share_url: str) -> list[dict]:
         raw_list = [data["data"]]
 
     if not raw_list:
-        raise RuntimeError("No file metadata found in TeraVortex response")
+        raise RuntimeError("No file metadata found in API response")
 
     root_stream = data.get("stream") if isinstance(data.get("stream"), dict) else {}
     root_proxy = data.get("proxy") if isinstance(data.get("proxy"), dict) else {}
     root_dl = data.get("download") if isinstance(data.get("download"), dict) else {}
 
     root_playlist = (
-        first_http(root_stream.get("playlist_proxy"))
-        or first_http(root_proxy.get("playlist"))
+        first_http(root_proxy.get("playlist"))
+        or first_http(root_stream.get("playlist_proxy"))
         or first_http(root_stream.get("playlist"))
         or first_http(root_stream.get("url"))
     )
     root_download = (
-        first_http(root_dl.get("direct_url"))
-        or first_http(root_dl.get("url"))
+        first_http(root_dl.get("fast_download_url"))
         or first_http(root_proxy.get("download"))
+        or first_http(root_dl.get("direct_url"))
+        or first_http(root_dl.get("url"))
         or first_http(data.get("download_url"))
     )
+    root_direct = (
+        first_http(root_dl.get("direct_url"))
+        or first_http(root_dl.get("url"))
+        or first_http(root_dl.get("fast_download_url"))
+        or root_download
+    )
+
     root_thumb = None
     if isinstance(data.get("thumbnails"), dict):
         th = data["thumbnails"]
@@ -265,21 +273,26 @@ def fetch_share_meta(share_url: str) -> list[dict]:
         item_dl = item.get("download") if isinstance(item.get("download"), dict) else {}
         item_st = item.get("stream") if isinstance(item.get("stream"), dict) else {}
 
+        # Download: fast_download_url / proxy.download -> fallback direct_url
         dl = (
-            first_http(item.get("download_url"))
-            or first_http(item.get("dlink"))
+            first_http(item_dl.get("fast_download_url"))
             or first_http(item_dl.get("direct_url"))
             or first_http(item_dl.get("url"))
+            or first_http(item.get("download_url"))
+            or first_http(item.get("dlink"))
             or first_http(item.get("direct_url"))
             or root_download
         )
+        # Stream: direct_url (mp4) -> fallback playlist_proxy
         st = (
-            first_http(item_st.get("playlist_proxy"))
+            first_http(item_dl.get("direct_url"))
+            or first_http(item.get("direct_url"))
+            or first_http(item_st.get("playlist_proxy"))
             or first_http(item_st.get("playlist"))
             or first_http(item_st.get("url"))
             or first_http(item.get("stream_url"))
             or first_http(item.get("play_url"))
-            or first_http(item.get("direct_url"))
+            or root_direct
             or root_playlist
         )
 
@@ -314,7 +327,7 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     return files
 
 # ================================================================
-# UI Render
+# UI Render (Original Style + SS Thumbnail)
 # ================================================================
 def build_meta_line(f: dict) -> str:
     parts = []
@@ -442,7 +455,7 @@ HELP_TEXT = (
     "2️⃣ Paste it here in the chat.\n"
     "3️⃣ Wait for extraction...\n"
     "4️⃣ Use 🔵 <b>Download</b> or 🔴 <b>Stream</b> buttons.\n\n"
-    "⚠️ <i>Note: Session links may expire after a few hours.</i>"
+    "⚠️ <i>Note: Links are session-bound and may expire after a few hours.</i>"
 )
 
 @router.message(CommandStart())
@@ -611,10 +624,9 @@ app = FastAPI()
 @app.get("/")
 async def root():
     return {
-        "service": "terabox-bot (TeraVortex)",
+        "service": "terabox-bot (Teradlxy)",
         "status": "ok",
-        "cookie_hardcoded": True,
-        "cookie_preview": NDUS_COOKIE[:8] + "...",
+        "api": TB_API_URL,
         "webhook": "/api/webhook",
         "test": "/api/test?url=...",
     }
@@ -626,13 +638,12 @@ async def test_extract(url: str):
         files = fetch_share_meta(url)
         return {
             "ok": True,
-            "cookie_hardcoded": True,
             "elapsed_s": round(time.time() - t0, 1),
             "count": len(files),
             "files": files,
         }
     except Exception as e:
-        return {"ok": False, "cookie_hardcoded": True, "error": str(e)}
+        return {"ok": False, "error": str(e)}
 
 @app.post("/api/webhook")
 async def webhook(request: Request) -> Response:
@@ -645,4 +656,4 @@ async def webhook(request: Request) -> Response:
 
 @app.get("/api/webhook")
 async def health():
-    return {"status": "ok", "service": "terabox-bot", "cookie_hardcoded": True}
+    return {"status": "ok", "service": "terabox-bot"}
