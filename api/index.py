@@ -1,4 +1,5 @@
-# api/index.py — Terabox -> Telegram Bot (Teradlxy API + Original UI)
+# api/index.py — Terabox -> Telegram Bot
+# UI restored + Thumbnail/SS Preview | Direct API: terabox-dl-pink.vercel.app
 import os
 import html
 import logging
@@ -6,7 +7,7 @@ import re
 import secrets
 import time
 import asyncio
-from typing import Optional, Any
+from typing import Optional
 
 import requests
 from fastapi import FastAPI, Request, Response
@@ -23,17 +24,13 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================================================================
-# CONFIG
+# CONFIG (SOLVER_URL, TB_BASE, TS_SITEKEY বাদ)
 # ================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-# আপনার নতুন Teradlxy ডিপ্লয় URL
-TB_API_URL = "https://teradlxy.vercel.app/api/resolve"
-
-# ঐচ্ছিক: Teradlxy সার্ভারে NDUS সেট থাকলে এটা লাগবে না,
-# তবুও ফলব্যাক হিসেবে ENV থেকে নেওয়া হচ্ছে
-NDUS_COOKIE = (os.environ.get("NDUS") or "").strip()
+TB_API_URL = "https://terabox-dl-pink.vercel.app/api"
+TB_API_KEY = "7354"
 
 if not all([BOT_TOKEN, WEBHOOK_SECRET]):
     raise ValueError("Missing BOT_TOKEN or WEBHOOK_SECRET environment variable!")
@@ -52,7 +49,6 @@ TB_HOSTS = (
     "freeterabox.com", "1024tera.com", "momerybox.com", "tibibox.com",
     "terabox.fun", "4funbox.co", "terasharelink.com", "gibibox.com",
     "teraboxshare.com", "teraboxlink.com", "terasharefile.com",
-    "dumbox.com", "terafileshare.com", "teraboxurl.com",
 )
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -99,9 +95,7 @@ def _clip(s: str, n: int = 42) -> str:
     s = s or ""
     return s if len(s) <= n else s[: n - 3] + "…"
 
-def format_size(val: Any) -> str:
-    if val is None:
-        return "?"
+def format_size(val) -> str:
     if isinstance(val, dict):
         if val.get("text"):
             return str(val["text"])
@@ -120,230 +114,139 @@ def format_size(val: Any) -> str:
                 return f"{b:.2f} {unit}"
             b /= 1024
         return f"{b:.2f} PB"
-    s = str(val).strip()
-    return s if s else "?"
+    if val is not None and str(val).strip():
+        return str(val)
+    return "?"
 
-def format_duration(val: Any) -> str:
-    if isinstance(val, str) and val.strip():
-        return val.strip()
+def format_duration(sec) -> str:
     try:
-        sec = int(val)
+        sec = int(sec)
         if sec <= 0:
             return ""
         h, rem = divmod(sec, 3600)
         m, s = divmod(rem, 60)
-        return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+        if h:
+            return f"{h}:{m:02d}:{s:02d}"
+        return f"{m:02d}:{s:02d}"
     except Exception:
         return ""
 
-def first_http(val: Any) -> Optional[str]:
-    if isinstance(val, str):
-        v = val.strip()
-        if v.startswith("http://") or v.startswith("https://"):
-            return v
-    elif isinstance(val, dict):
-        for v in val.values():
-            res = first_http(v)
-            if res:
-                return res
-    elif isinstance(val, list):
-        for v in val:
-            res = first_http(v)
-            if res:
-                return res
-    return None
+def format_resolution(res) -> str:
+    if isinstance(res, dict):
+        w = res.get("width")
+        h = res.get("height")
+        if w and h:
+            return f"{w}x{h}"
+    return ""
 
 # ================================================================
-# Teradlxy API Call
+# Exact Parser for terabox-dl-pink.vercel.app/api JSON
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
-    payload: dict[str, Any] = {"url": share_url}
-    if NDUS_COOKIE:
-        payload["cookie"] = NDUS_COOKIE
-
-    headers = {
-        "User-Agent": UA,
-        "Accept": "application/json",
-        "Content-Type": "application/json",
-    }
-
     try:
-        r = requests.post(
+        r = requests.get(
             TB_API_URL,
-            json=payload,
-            headers=headers,
-            timeout=55,
+            params={"url": share_url, "key": TB_API_KEY},
+            headers={"User-Agent": UA, "Accept": "application/json"},
+            timeout=60,
         )
-        if r.status_code == 405:
-            # কিছু ফোর্কে শুধু GET সাপোর্ট করে
-            r = requests.get(
-                TB_API_URL,
-                params=payload,
-                headers=headers,
-                timeout=55,
-            )
         r.raise_for_status()
         data = r.json()
     except Exception as e:
-        raise RuntimeError(f"Teradlxy API request failed: {e}") from e
+        raise RuntimeError(f"API request failed: {e}") from e
 
     if not isinstance(data, dict):
         raise RuntimeError("Invalid API response format")
 
-    if data.get("ok") is False or data.get("success") is False:
-        raise RuntimeError(data.get("error") or data.get("message") or "API error")
+    if data.get("status") and str(data.get("status")).lower() != "success":
+        raise RuntimeError(data.get("message") or f"API status: {data.get('status')}")
 
-    raw_list = None
-    for key in ("files", "list", "items"):
-        if isinstance(data.get(key), list) and data[key]:
-            raw_list = data[key]
-            break
-
-    if not raw_list and isinstance(data.get("data"), dict):
-        d = data["data"]
-        for key in ("files", "list", "items"):
-            if isinstance(d.get(key), list) and d[key]:
-                raw_list = d[key]
-                break
-
-    if not raw_list and isinstance(data.get("file"), dict):
-        raw_list = [data["file"]]
-
-    if not raw_list and isinstance(data.get("data"), dict) and any(
-        k in data["data"] for k in ("name", "filename", "stream", "download")
-    ):
-        raw_list = [data["data"]]
-
-    if not raw_list:
-        raise RuntimeError("No file metadata found in API response")
-
-    root_stream = data.get("stream") if isinstance(data.get("stream"), dict) else {}
-    root_proxy = data.get("proxy") if isinstance(data.get("proxy"), dict) else {}
     root_dl = data.get("download") if isinstance(data.get("download"), dict) else {}
+    root_file = data.get("file") if isinstance(data.get("file"), dict) else {}
+    root_thumbs = data.get("thumbnails") if isinstance(data.get("thumbnails"), dict) else {}
 
-    root_playlist = (
-        first_http(root_proxy.get("playlist"))
-        or first_http(root_stream.get("playlist_proxy"))
-        or first_http(root_stream.get("playlist"))
-        or first_http(root_stream.get("url"))
-    )
-    root_download = (
-        first_http(root_dl.get("fast_download_url"))
-        or first_http(root_proxy.get("download"))
-        or first_http(root_dl.get("direct_url"))
-        or first_http(root_dl.get("url"))
-        or first_http(data.get("download_url"))
-    )
-    root_direct = (
-        first_http(root_dl.get("direct_url"))
-        or first_http(root_dl.get("url"))
-        or first_http(root_dl.get("fast_download_url"))
-        or root_download
-    )
-
-    root_thumb = None
-    if isinstance(data.get("thumbnails"), dict):
-        th = data["thumbnails"]
-        root_thumb = th.get("large") or th.get("medium") or th.get("small") or th.get("icon")
+    root_direct = root_dl.get("direct_url")
+    root_fast = root_dl.get("fast_download_url")
+    root_thumb = root_thumbs.get("large") or root_thumbs.get("medium") or root_thumbs.get("small")
 
     files: list[dict] = []
-    for item in raw_list:
-        if not isinstance(item, dict):
-            continue
+    raw_files = data.get("files")
 
-        name = (
-            item.get("name")
-            or item.get("filename")
-            or item.get("server_filename")
-            or data.get("title")
-            or "unknown"
-        )
-        size = format_size(item.get("size_human") or item.get("size") or data.get("total_size"))
-        duration = format_duration(item.get("duration_hms") or item.get("duration"))
+    if isinstance(raw_files, list) and raw_files:
+        for item in raw_files:
+            if not isinstance(item, dict):
+                continue
 
-        w = item.get("width")
-        h = item.get("height")
-        if w and h:
-            resolution = f"{w}x{h}"
-        elif isinstance(item.get("resolution"), dict):
-            resolution = f"{item['resolution'].get('width','')}x{item['resolution'].get('height','')}"
-        else:
-            resolution = ""
+            dld = item.get("download") if isinstance(item.get("download"), dict) else root_dl
+            thumbs = item.get("thumbnails") if isinstance(item.get("thumbnails"), dict) else root_thumbs
 
-        item_dl = item.get("download") if isinstance(item.get("download"), dict) else {}
-        item_st = item.get("stream") if isinstance(item.get("stream"), dict) else {}
+            name = (
+                item.get("name")
+                or root_file.get("name")
+                or data.get("title")
+                or "unknown"
+            )
+            size = format_size(item.get("size") or data.get("total_size") or root_file.get("size"))
+            duration = format_duration(item.get("duration") or root_file.get("duration"))
+            resolution = format_resolution(item.get("resolution") or root_file.get("resolution"))
 
-        # Download: fast_download_url / proxy.download -> fallback direct_url
-        dl = (
-            first_http(item_dl.get("fast_download_url"))
-            or first_http(item_dl.get("direct_url"))
-            or first_http(item_dl.get("url"))
-            or first_http(item.get("download_url"))
-            or first_http(item.get("dlink"))
-            or first_http(item.get("direct_url"))
-            or root_download
-        )
-        # Stream: direct_url (mp4) -> fallback playlist_proxy
-        st = (
-            first_http(item_dl.get("direct_url"))
-            or first_http(item.get("direct_url"))
-            or first_http(item_st.get("playlist_proxy"))
-            or first_http(item_st.get("playlist"))
-            or first_http(item_st.get("url"))
-            or first_http(item.get("stream_url"))
-            or first_http(item.get("play_url"))
-            or root_direct
-            or root_playlist
-        )
+            # 🔵 Download: fast_download_url (forces proxy download) fallback direct_url
+            dl = dld.get("fast_download_url") or dld.get("direct_url") or root_fast or root_direct
+            # 🔴 Stream: direct_url fallback fast_download_url
+            st = dld.get("direct_url") or dld.get("fast_download_url") or root_direct or root_fast
+            # 🖼️ Thumbnail / SS
+            thumb = thumbs.get("large") or thumbs.get("medium") or thumbs.get("small") or root_thumb
 
-        thumbs = item.get("thumbnails") if isinstance(item.get("thumbnails"), dict) else {}
-        thumb = (
-            thumbs.get("large")
-            or thumbs.get("medium")
-            or thumbs.get("small")
-            or thumbs.get("icon")
-            or root_thumb
-            or ""
-        )
-
-        if not dl and st:
-            dl = st
-        if not st and dl:
-            st = dl
-
-        files.append({
-            "name": name,
-            "size": size,
-            "duration": duration,
-            "resolution": resolution,
-            "direct": dl or "N/A",
-            "stream": st or "N/A",
-            "thumb": thumb,
-        })
+            files.append({
+                "name": name,
+                "size": size,
+                "duration": duration,
+                "resolution": resolution,
+                "direct": dl or "N/A",
+                "stream": st or dl or "N/A",
+                "thumb": thumb or "",
+            })
+    else:
+        # Single file fallback
+        name = root_file.get("name") or data.get("title") or "unknown"
+        size = format_size(data.get("total_size") or root_file.get("size"))
+        duration = format_duration(root_file.get("duration"))
+        resolution = format_resolution(root_file.get("resolution"))
+        dl = root_fast or root_direct
+        st = root_direct or root_fast
+        if dl or st:
+            files.append({
+                "name": name,
+                "size": size,
+                "duration": duration,
+                "resolution": resolution,
+                "direct": dl or st or "N/A",
+                "stream": st or dl or "N/A",
+                "thumb": root_thumb or "",
+            })
 
     if not files:
-        raise RuntimeError("No usable files found")
+        raise RuntimeError("No download/stream link found in API response")
 
     return files
 
 # ================================================================
-# UI Render (Original Style + SS Thumbnail)
+# Render UI (Original Style + SS Thumbnail)
 # ================================================================
 def build_meta_line(f: dict) -> str:
     parts = []
     if f.get("size") and f["size"] != "?":
         parts.append(str(f["size"]))
     if f.get("duration"):
-        parts.append(str(f["duration"]))
+        parts.append(f['duration'])
     if f.get("resolution"):
-        parts.append(str(f["resolution"]))
+        parts.append(f['resolution'])
     return " · ".join(parts) if parts else "?"
 
 def render_single_file_card(f: dict, index: int, total: int) -> tuple[str, InlineKeyboardMarkup]:
     name = f.get("name") or "unknown"
     dl = f.get("direct") or ""
     st = f.get("stream") or ""
-    meta = build_meta_line(f)
 
     chips = []
     if dl and dl != "N/A":
@@ -351,6 +254,8 @@ def render_single_file_card(f: dict, index: int, total: int) -> tuple[str, Inlin
     if st and st != "N/A":
         chips.append("🔴 Stream")
     chip_line = " · ".join(chips) if chips else "No links"
+
+    meta = build_meta_line(f)
 
     lines = [
         "🔥 <b>T E R A B O X - B O T</b> 🔥",
@@ -455,7 +360,7 @@ HELP_TEXT = (
     "2️⃣ Paste it here in the chat.\n"
     "3️⃣ Wait for extraction...\n"
     "4️⃣ Use 🔵 <b>Download</b> or 🔴 <b>Stream</b> buttons.\n\n"
-    "⚠️ <i>Note: Links are session-bound and may expire after a few hours.</i>"
+    "⚠️ <i>Note: Links are session-bound and expire in ~8h.</i>"
 )
 
 @router.message(CommandStart())
@@ -581,6 +486,8 @@ async def on_text(msg: Message):
         pass
 
     total = len(files)
+
+    # 🖼️ Single file or per-file photo card with SS (Thumbnail) if available
     if total == 1:
         f = files[0]
         caption, kb = render_single_file_card(f, 1, total)
@@ -588,14 +495,28 @@ async def on_text(msg: Message):
         sent = False
         if thumb:
             try:
-                await msg.answer_photo(photo=thumb, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+                await msg.answer_photo(
+                    photo=thumb,
+                    caption=caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                )
                 sent = True
             except Exception as e:
                 LOG.warning("send_photo failed: %s", e)
         if not sent:
-            await msg.answer(caption, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+            try:
+                await msg.answer(
+                    caption,
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=kb,
+                    disable_web_page_preview=True,
+                )
+            except Exception as e:
+                LOG.exception("send failed: %s", e)
         return
 
+    # Folder / multiple files: try photo card per file (up to 10), else chunk text
     if total <= 10:
         for idx, f in enumerate(files, start=1):
             caption, kb = render_single_file_card(f, idx, total)
@@ -603,18 +524,42 @@ async def on_text(msg: Message):
             sent = False
             if thumb:
                 try:
-                    await msg.answer_photo(photo=thumb, caption=caption, parse_mode=ParseMode.HTML, reply_markup=kb)
+                    await msg.answer_photo(
+                        photo=thumb,
+                        caption=caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                    )
                     sent = True
                 except Exception as e:
                     LOG.warning("send_photo failed: %s", e)
             if not sent:
-                await msg.answer(caption, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+                try:
+                    await msg.answer(
+                        caption,
+                        parse_mode=ParseMode.HTML,
+                        reply_markup=kb,
+                        disable_web_page_preview=True,
+                    )
+                except Exception as e:
+                    LOG.exception("send failed: %s", e)
+                    break
         return
 
+    # Large folder -> chunked text
     for start in range(0, total, CHUNK):
         chunk = files[start:start + CHUNK]
         text, kb = render_chunk(chunk, start, total)
-        await msg.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb, disable_web_page_preview=True)
+        try:
+            await msg.answer(
+                text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=kb,
+                disable_web_page_preview=True,
+            )
+        except Exception as e:
+            LOG.exception("send failed: %s", e)
+            break
 
 # ================================================================
 # FastAPI
@@ -624,9 +569,8 @@ app = FastAPI()
 @app.get("/")
 async def root():
     return {
-        "service": "terabox-bot (Teradlxy)",
+        "service": "terabox-bot",
         "status": "ok",
-        "api": TB_API_URL,
         "webhook": "/api/webhook",
         "test": "/api/test?url=...",
     }
