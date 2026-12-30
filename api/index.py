@@ -1,5 +1,5 @@
-# api/index.py — Terabox -> Telegram bot (Ultra UI + Live Progress)
-# MODIFIED: direct API call to terabox-dl-pink.vercel.app instead of external solver
+# api/index.py — Terabox -> Telegram Bot
+# UI 100% original restored | Direct API: terabox-dl-pink.vercel.app
 import os
 import html
 import logging
@@ -24,13 +24,12 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================================================================
-# CONFIG
+# CONFIG (SOLVER_URL, TB_BASE, TS_SITEKEY বাদ দেওয়া হয়েছে)
 # ================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-# New direct API (no solver)
-TB_API_BASE = "https://terabox-dl-pink.vercel.app/api"
+TB_API_URL = "https://terabox-dl-pink.vercel.app/api"
 TB_API_KEY = "7354"
 
 if not all([BOT_TOKEN, WEBHOOK_SECRET]):
@@ -44,9 +43,6 @@ UA = (
 COOLDOWN = 5.0
 CHUNK = 5
 
-# ================================================================
-# TB_HOSTS
-# ================================================================
 TB_HOSTS = (
     "terabox.com", "terabox.app", "terabox.link", "teraboxapp.com",
     "1024terabox.com", "4funbox.com", "mirrobox.com", "nephobox.com",
@@ -84,7 +80,7 @@ def file_icon(name: str) -> str:
     if n.endswith((".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac")):
         return "🎵"
     if n.endswith((".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".svg")):
-        return "🖼"
+        return "🖼️"
     if n.endswith((".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2")):
         return "📦"
     if n.endswith((".pdf", ".doc", ".docx", ".txt", ".epub", ".mobi", ".csv")):
@@ -100,16 +96,12 @@ def _clip(s: str, n: int = 42) -> str:
     return s if len(s) <= n else s[: n - 3] + "…"
 
 # ================================================================
-# NEW: direct API fetch (replaces old solver flow)
+# Direct API Call
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
-    """
-    Call the direct terabox-dl-pink API and normalize the response
-    into the list-of-dicts format expected by render_chunk().
-    """
     try:
         r = requests.get(
-            TB_API_BASE,
+            TB_API_URL,
             params={"url": share_url, "key": TB_API_KEY},
             headers={"User-Agent": UA, "Accept": "application/json"},
             timeout=60,
@@ -119,16 +111,14 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     except Exception as e:
         raise RuntimeError(f"API request failed: {e}") from e
 
-    # Some APIs wrap errors in {ok: false, error: "..."}
     if isinstance(data, dict) and data.get("ok") is False:
-        raise RuntimeError(data.get("error") or "API returned ok=false")
+        raise RuntimeError(data.get("error") or data.get("message") or "API error")
 
     files: list[dict] = []
 
-    # Case 1: response contains a list of files under "list" or "files"
     raw_list = None
     if isinstance(data, dict):
-        raw_list = data.get("list") or data.get("files")
+        raw_list = data.get("list") or data.get("files") or data.get("data")
     elif isinstance(data, list):
         raw_list = data
 
@@ -152,43 +142,44 @@ def fetch_share_meta(share_url: str) -> list[dict]:
                     item.get("direct_link")
                     or item.get("download_url")
                     or item.get("dlink")
+                    or item.get("url")
                     or "N/A"
                 ),
                 "stream": (
                     item.get("stream_url")
                     or item.get("streaming_url")
+                    or item.get("play_url")
                     or "N/A"
                 ),
             })
 
-    # Case 2: single-file response (e.g. {ok, filename, size, download_url, stream_url})
     if not files and isinstance(data, dict):
-        dl = data.get("download_url") or data.get("dlink") or data.get("direct_link")
-        st = data.get("stream_url") or data.get("streaming_url")
+        dl = data.get("download_url") or data.get("dlink") or data.get("direct_link") or data.get("url")
+        st = data.get("stream_url") or data.get("streaming_url") or data.get("play_url")
         if dl or st:
             files.append({
                 "name": data.get("filename") or data.get("name") or "unknown",
-                "size": data.get("size") or "?",
+                "size": data.get("size") or data.get("formatted_size") or "?",
                 "direct": dl or "N/A",
                 "stream": st or "N/A",
             })
 
     if not files:
-        raise RuntimeError("API returned no usable file metadata")
+        raise RuntimeError("No file metadata found from API")
 
     return files
 
 # ================================================================
-# render (unchanged UI)
+# Render UI (Original Style)
 # ================================================================
 def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
     pages = max(1, (total + CHUNK - 1) // CHUNK)
     page = offset // CHUNK + 1
 
-    lines = ["🔰 T E R A B O X - B O T 🔰", ""]
+    lines = ["🔥 <b>T E R A B O X - B O T</b> 🔥", ""]
     kb = InlineKeyboardBuilder()
 
-    for i, f in enumerate(chunk):
+    for f in chunk:
         name = f.get("name") or "unknown"
         size = f.get("size") or "?"
         dl = f.get("direct") or ""
@@ -196,20 +187,20 @@ def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
 
         chips = []
         if dl and dl != "N/A":
-            chips.append("⬇️ DL")
+            chips.append("🔵 Download")
         if st and st != "N/A":
-            chips.append("▶️ STR")
-        chip_line = " · ".join(chips) if chips else "no links"
+            chips.append("🔴 Stream")
+        chip_line = " · ".join(chips) if chips else "No links"
 
-        lines.append(f"{file_icon(name)} `{html.escape(_clip(name, 42))}`")
-        lines.append(f"   {html.escape(size)} · {chip_line}")
+        lines.append(f"{file_icon(name)} <b>{html.escape(_clip(name, 42))}</b>")
+        lines.append(f"   <i>{html.escape(str(size))}</i> · {chip_line}")
         lines.append("")
 
         row1 = []
         if dl and dl != "N/A":
-            row1.append(InlineKeyboardButton(text="⬇️ Download Now", url=dl))
+            row1.append(InlineKeyboardButton(text="🔵 Download", url=dl))
         if st and st != "N/A":
-            row1.append(InlineKeyboardButton(text="▶️ Stream Now", url=st))
+            row1.append(InlineKeyboardButton(text="🔴 Stream", url=st))
         if row1:
             kb.row(*row1)
 
@@ -217,11 +208,11 @@ def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
         if dl and dl != "N/A":
             tok = secrets.token_hex(6)
             COPY_CACHE[tok] = dl
-            row2.append(InlineKeyboardButton(text="📋 Copy DL Link", callback_data=f"copy:{tok}"))
+            row2.append(InlineKeyboardButton(text="📋 Copy DL", callback_data=f"copy:{tok}"))
         if st and st != "N/A":
             tok = secrets.token_hex(6)
             COPY_CACHE[tok] = st
-            row2.append(InlineKeyboardButton(text="📋 Copy Stream Link", callback_data=f"copy:{tok}"))
+            row2.append(InlineKeyboardButton(text="📋 Copy Stream", callback_data=f"copy:{tok}"))
         if row2:
             kb.row(*row2)
 
@@ -229,65 +220,58 @@ def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
         for k in list(COPY_CACHE.keys())[:200]:
             COPY_CACHE.pop(k, None)
 
-    lines.append("➖➖➖➖➖➖➖➖➖➖➖➖➖➖")
-    lines.append(f"📁 {total} file{'s' if total != 1 else ''} · page {page}/{pages}")
-    lines.append("➖➖➖➖➖➖➖➖➖➖➖➖➖➖")
+    footer = f"📁 Total: {total} file{'s' if total != 1 else ''} · Page {page}/{pages}"
+    lines.append(f"<blockquote>{footer}</blockquote>")
 
     return "\n".join(lines), kb.as_markup()
 
 # ================================================================
-# aiogram (unchanged)
+# Aiogram Setup
 # ================================================================
 bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 router = Router()
 dp.include_router(router)
 
+HELP_TEXT = (
+    "📖 <b>How to use this bot:</b>\n\n"
+    "1️⃣ Copy any Terabox link (<code>terabox.com</code>, <code>teraboxlink.com</code>, etc.)\n"
+    "2️⃣ Paste it here in the chat.\n"
+    "3️⃣ Wait for extraction...\n"
+    "4️⃣ Use 🔵 <b>Download</b> or 🔴 <b>Stream</b> buttons.\n\n"
+    "⚠️ <i>Note: Links are session-bound and may expire after a few hours.</i>"
+)
+
 @router.message(CommandStart())
 async def cmd_start(msg: Message):
     kb = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="📖 How to use", callback_data="help"),
-         InlineKeyboardButton(text="👨‍💻 Developer", url="https://t.me/shakib2016")]
+        [
+            InlineKeyboardButton(text="📖 How to use", callback_data="help"),
+            InlineKeyboardButton(text="👨‍💻 Developer", url="https://t.me/shakib2016"),
+        ]
     ])
-    await msg.answer(
-        "🔰 T E R A B O X - B O T 🔰\n\n"
-        "> STATUS: System Online\n"
+    text = (
+        "🔥 <b>T E R A B O X - B O T</b> 🔥\n\n"
+        "<blockquote>STATUS: 🟢 System Online\n"
         "MODE: ⚡ Turbo Extraction\n"
-        "SECURITY: Direct API\n\n"
-        "> ⬇️ Download — Save any file to your device.\n"
-        "> ▶️ Stream — Watch instantly without downloading.\n\n"
-        "⚡ Send a Terabox share link to extract...",
-        parse_mode=ParseMode.HTML,
-        reply_markup=kb,
+        "SECURITY: 🔓 Bypass Active</blockquote>\n\n"
+        "<blockquote>🔵 <b>Download</b> — <i>Save any file to your device.</i>\n"
+        "🔴 <b>Stream</b> — <i>Watch instantly without downloading.</i></blockquote>\n\n"
+        "⚡ <i>Send a Terabox share link to extract...</i>"
     )
+    await msg.answer(text, parse_mode=ParseMode.HTML, reply_markup=kb)
 
 @router.message(Command("help"))
 async def cmd_help(msg: Message):
-    await msg.answer(
-        "📖 How to use this bot:\n\n"
-        "1️⃣ Copy any Terabox link (terabox.com, 1024terabox.com, etc.)\n"
-        "2️⃣ Paste it here in the chat.\n"
-        "3️⃣ Wait for extraction...\n"
-        "4️⃣ Use ⬇️ Download or ▶️ Stream buttons.\n\n"
-        "⚠️ Note: Links are session-bound and may expire after a few hours.",
-        parse_mode=ParseMode.HTML,
-    )
+    await msg.answer(HELP_TEXT, parse_mode=ParseMode.HTML)
 
 @router.message(Command("id"))
 async def cmd_id(msg: Message):
-    await msg.answer(f"`{msg.from_user.id}`", parse_mode=ParseMode.HTML)
+    await msg.answer(f"<code>{msg.from_user.id}</code>", parse_mode=ParseMode.HTML)
 
 @router.callback_query(F.data == "help")
 async def cb_help(cb: CallbackQuery):
-    await cb.message.answer(
-        "📖 How to use this bot:\n\n"
-        "1️⃣ Copy any Terabox link (terabox.com, 1024terabox.com, etc.)\n"
-        "2️⃣ Paste it here in the chat.\n"
-        "3️⃣ Wait for extraction...\n"
-        "4️⃣ Use ⬇️ Download or ▶️ Stream buttons.\n\n"
-        "⚠️ Note: Links are session-bound and may expire after a few hours.",
-        parse_mode=ParseMode.HTML,
-    )
+    await cb.message.answer(HELP_TEXT, parse_mode=ParseMode.HTML)
     await cb.answer()
 
 @router.callback_query(F.data.startswith("copy:"))
@@ -295,13 +279,13 @@ async def cb_copy(cb: CallbackQuery):
     tok = cb.data.split(":", 1)[1]
     link = COPY_CACHE.get(tok)
     if not link:
-        await cb.answer("Link expired, please re-extract the URL.", show_alert=True)
+        await cb.answer("Link expired, please re-extract.", show_alert=True)
         return
     await cb.message.answer(
-        f"`{html.escape(link)}`\n\n" "👆 tap the text above to copy",
+        f"<code>{html.escape(link)}</code>\n\n👆 <i>Tap the link above to copy</i>",
         parse_mode=ParseMode.HTML,
     )
-    await cb.answer("Sent!")
+    await cb.answer("Copied!")
 
 @router.message(F.text)
 async def on_text(msg: Message):
@@ -318,10 +302,10 @@ async def on_text(msg: Message):
     COOLDOWN_BY_UID[uid] = now
 
     status = await msg.reply(
-        "⏳ Processing your link...\n"
-        "🔰 T E R A B O X - B O T 🔰\n\n"
-        "🔗 Contacting API...\n"
-        "`[██░░░░░░░░] 20%`",
+        "⏳ <i>Processing your link...</i>\n"
+        "🔥 <b>T E R A B O X - B O T</b> 🔥\n\n"
+        "<blockquote>🔗 Contacting API...\n"
+        "<code>[██░░░░░░░░] 20%</code></blockquote>",
         parse_mode=ParseMode.HTML,
     )
 
@@ -342,10 +326,9 @@ async def on_text(msg: Message):
                 _, text, bar = stages[current_stage]
                 try:
                     await status.edit_text(
-                        f"⏳ Processing your link...\n"
-                        f"🔰 T E R A B O X - B O T 🔰\n\n"
-                        f"{text}\n"
-                        f"`{bar}`",
+                        "⏳ <i>Processing your link...</i>\n"
+                        "🔥 <b>T E R A B O X - B O T</b> 🔥\n\n"
+                        f"<blockquote>{text}\n<code>{bar}</code></blockquote>",
                         parse_mode=ParseMode.HTML,
                     )
                 except Exception:
@@ -360,12 +343,14 @@ async def on_text(msg: Message):
     except Exception as e:
         stop_progress.set()
         progress_task.cancel()
+        # Error হলে cooldown রিসেট যাতে সাথে সাথে আবার চেষ্টা করা যায়
+        COOLDOWN_BY_UID.pop(uid, None)
         LOG.exception("fetch failed")
         try:
             await status.edit_text(
-                "❌ Extraction Failed\n\n"
-                f"`{html.escape(str(e))[:600]}`\n\n"
-                "link expired / private / API error",
+                "❌ <b>Extraction Failed</b>\n\n"
+                f"<blockquote><code>{html.escape(str(e))[:500]}</code></blockquote>\n\n"
+                "🔁 <i>Link expired / private / API error</i>",
                 parse_mode=ParseMode.HTML,
             )
         except Exception:
@@ -396,29 +381,30 @@ async def on_text(msg: Message):
             break
 
 # ================================================================
-# fastapi
+# FastAPI
 # ================================================================
 app = FastAPI()
 
 @app.get("/")
 async def root():
-    return {"service": "terabox-bot", "status": "ok", "webhook": "/api/webhook", "test": "/api/test?url=..."}
+    return {
+        "service": "terabox-bot",
+        "status": "ok",
+        "webhook": "/api/webhook",
+        "test": "/api/test?url=...",
+    }
 
 @app.get("/api/test")
 async def test_extract(url: str):
     try:
         t0 = time.time()
         files = fetch_share_meta(url)
-        return {"ok": True, "elapsed_s": round(time.time() - t0, 1), "count": len(files), "files": files}
-    except Exception as e:
-        return {"ok": False, "error": str(e)}
-
-@app.get("/api/api-health")
-async def api_health():
-    """Optional health check for the direct API."""
-    try:
-        r = requests.get(TB_API_BASE, params={"url": "https://www.terabox.com/s/1test", "key": TB_API_KEY}, timeout=10)
-        return {"ok": True, "status_code": r.status_code}
+        return {
+            "ok": True,
+            "elapsed_s": round(time.time() - t0, 1),
+            "count": len(files),
+            "files": files,
+        }
     except Exception as e:
         return {"ok": False, "error": str(e)}
 
