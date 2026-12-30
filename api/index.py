@@ -1,5 +1,5 @@
 # api/index.py — Terabox -> Telegram Bot
-# UI restored | Direct API with robust parser
+# UI 100% original | Exact parser for terabox-dl-pink API
 import os
 import html
 import logging
@@ -24,7 +24,7 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================================================================
-# CONFIG
+# CONFIG (SOLVER_URL, TB_BASE, TS_SITEKEY বাদ)
 # ================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
@@ -64,7 +64,7 @@ COOLDOWN_BY_UID: dict[int, float] = {}
 COPY_CACHE: dict[str, str] = {}
 
 # ================================================================
-# helpers
+# Helpers
 # ================================================================
 def find_terabox_url(text: str) -> Optional[str]:
     for m in URL_RE.finditer(text or ""):
@@ -95,8 +95,31 @@ def _clip(s: str, n: int = 42) -> str:
     s = s or ""
     return s if len(s) <= n else s[: n - 3] + "…"
 
+def format_size(val) -> str:
+    if isinstance(val, dict):
+        if val.get("text"):
+            return str(val["text"])
+        b = val.get("bytes")
+        if isinstance(b, (int, float)):
+            for unit in ("B", "KB", "MB", "GB", "TB"):
+                if b < 1024:
+                    return f"{b:.2f} {unit}"
+                b /= 1024
+            return f"{b:.2f} PB"
+        return "?"
+    if isinstance(val, (int, float)):
+        b = float(val)
+        for unit in ("B", "KB", "MB", "GB", "TB"):
+            if b < 1024:
+                return f"{b:.2f} {unit}"
+            b /= 1024
+        return f"{b:.2f} PB"
+    if val is not None and str(val).strip():
+        return str(val)
+    return "?"
+
 # ================================================================
-# ROBUST Direct API Parser (supports many field names)
+# Exact Parser for terabox-dl-pink.vercel.app/api JSON
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
     try:
@@ -111,127 +134,73 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     except Exception as e:
         raise RuntimeError(f"API request failed: {e}") from e
 
-    if isinstance(data, dict):
-        if data.get("ok") is False or data.get("success") is False:
-            err = data.get("error") or data.get("message") or "API error"
-            raise RuntimeError(str(err))
+    if not isinstance(data, dict):
+        raise RuntimeError("Invalid API response format")
+
+    if data.get("status") and str(data.get("status")).lower() != "success":
+        raise RuntimeError(data.get("message") or f"API status: {data.get('status')}")
+
+    dl_obj = data.get("download") if isinstance(data.get("download"), dict) else {}
+
+    root_direct = (
+        dl_obj.get("fast_download_url")
+        or dl_obj.get("direct_url")
+        or dl_obj.get("url")
+    )
+    root_stream = (
+        dl_obj.get("url")
+        or dl_obj.get("direct_url")
+        or dl_obj.get("fast_download_url")
+    )
 
     files: list[dict] = []
+    raw_files = data.get("files")
 
-    # Find the list of file entries in various response shapes
-    raw_list = None
-    if isinstance(data, dict):
-        for key in ("list", "files", "data", "items", "result"):
-            val = data.get(key)
-            if isinstance(val, list) and val:
-                raw_list = val
-                break
-            if isinstance(val, dict):
-                # e.g. {data: {list: [...]}} or {data: {files: [...]}}
-                for subkey in ("list", "files", "items"):
-                    sub = val.get(subkey)
-                    if isinstance(sub, list) and sub:
-                        raw_list = sub
-                        break
-                if raw_list:
-                    break
-    elif isinstance(data, list):
-        raw_list = data
-
-    if isinstance(raw_list, list) and raw_list:
-        for item in raw_list:
+    if isinstance(raw_files, list) and raw_files:
+        for item in raw_files:
             if not isinstance(item, dict):
                 continue
-            # Try many possible name keys
-            name = None
-            for nk in (
-                "server_filename", "filename", "file_name", "name",
-                "title", "file", "fileName"
-            ):
-                v = item.get(nk)
-                if v:
-                    name = str(v)
-                    break
-            # Try many possible size keys
-            size = None
-            for sk in (
-                "formatted_size", "size", "file_size", "filesize",
-                "human_size", "bytes_formatted"
-            ):
-                v = item.get(sk)
-                if v is not None and str(v).strip() != "":
-                    size = str(v)
-                    break
-            # Try many possible download link keys
-            dl = None
-            for dk in (
-                "direct_link", "download_url", "dlink", "url",
-                "downloadUrl", "download", "file_url", "dl_link",
-                "original_download_url", "original_url"
-            ):
-                v = item.get(dk)
-                if isinstance(v, str) and v.startswith("http"):
-                    dl = v
-                    break
-            # Try many possible stream link keys
-            st = None
-            for stk in (
-                "stream_url", "streaming_url", "play_url", "streamUrl",
-                "playUrl", "hls_url", "m3u8_url"
-            ):
-                v = item.get(stk)
-                if isinstance(v, str) and v.startswith("http"):
-                    st = v
-                    break
+            name = (
+                item.get("filename")
+                or item.get("name")
+                or data.get("title")
+                or "unknown"
+            )
+            size = format_size(item.get("size") or data.get("total_size"))
+            dl = (
+                item.get("download_url")
+                or item.get("direct_url")
+                or item.get("direct_link")
+                or root_direct
+            )
+            st = (
+                item.get("stream_url")
+                or item.get("streaming_url")
+                or root_stream
+                or dl
+            )
             files.append({
-                "name": name or "unknown",
-                "size": size or "?",
+                "name": name,
+                "size": size,
                 "direct": dl or "N/A",
-                "stream": st or "N/A",
+                "stream": st or dl or "N/A",
             })
-
-    # Fallback: single file object at root
-    if not files and isinstance(data, dict):
-        dl = None
-        for dk in (
-            "download_url", "dlink", "direct_link", "url",
-            "downloadUrl", "file_url", "original_download_url"
-        ):
-            v = data.get(dk)
-            if isinstance(v, str) and v.startswith("http"):
-                dl = v
-                break
-        st = None
-        for stk in (
-            "stream_url", "streaming_url", "play_url",
-            "streamUrl", "hls_url"
-        ):
-            v = data.get(stk)
-            if isinstance(v, str) and v.startswith("http"):
-                st = v
-                break
-        name = None
-        for nk in ("filename", "file_name", "name", "title"):
-            v = data.get(nk)
-            if v:
-                name = str(v)
-                break
-        size = None
-        for sk in ("size", "formatted_size", "file_size"):
-            v = data.get(sk)
-            if v is not None and str(v).strip() != "":
-                size = str(v)
-                break
+    else:
+        # Single file root response fallback
+        name = data.get("title") or data.get("filename") or "unknown"
+        size = format_size(data.get("total_size") or data.get("size"))
+        dl = root_direct
+        st = root_stream or dl
         if dl or st:
             files.append({
-                "name": name or "unknown",
-                "size": size or "?",
-                "direct": dl or "N/A",
-                "stream": st or "N/A",
+                "name": name,
+                "size": size,
+                "direct": dl or st or "N/A",
+                "stream": st or dl or "N/A",
             })
 
     if not files:
-        raise RuntimeError("No file metadata found. API response may have an unknown structure.")
+        raise RuntimeError("No download/stream link found in API response")
 
     return files
 
