@@ -1,4 +1,4 @@
-# api/index.py — Terabox -> Telegram Bot (TeraVortex API + NDUS cookie)
+# api/index.py — Terabox -> Telegram Bot (TeraVortex API + Hardcoded NDUS)
 import os
 import html
 import logging
@@ -28,8 +28,8 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-# Vercel-এ NDUS নামে সেট করবেন (অথবা TERABOX_NDUS)
-NDUS_COOKIE = (os.environ.get("NDUS") or os.environ.get("TERABOX_NDUS") or "").strip()
+# সরাসরি এখানে NDUS বসানো হলো (ENV থাকলে সেটাকেও অগ্রাধিকার দেবে না, হার্ডকোডই চলবে)
+NDUS_COOKIE = "Yvl6bdSpeHuiuyUXTBP1GgMMiV0EZ_XLiGf95NU1"
 
 TB_API_URL = "https://teravortex.vercel.app/api/resolve"
 
@@ -152,22 +152,33 @@ def first_http(val: Any) -> Optional[str]:
     return None
 
 # ================================================================
-# TeraVortex API Call (with NDUS cookie)
+# TeraVortex API Call (with Hardcoded NDUS cookie)
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
-    payload: dict[str, Any] = {"url": share_url}
-    if NDUS_COOKIE:
-        payload["cookie"] = NDUS_COOKIE
+    # কুকি সব ফরম্যাটে পাঠানো হচ্ছে যাতে API যেভাবেই চেক করুক ধরে ফেলে
+    payload: dict[str, Any] = {
+        "url": share_url,
+        "cookie": NDUS_COOKIE,
+        "ndus": NDUS_COOKIE,
+    }
+    params = {
+        "url": share_url,
+        "cookie": NDUS_COOKIE,
+        "ndus": NDUS_COOKIE,
+    }
+    headers = {
+        "User-Agent": UA,
+        "Accept": "application/json",
+        "Content-Type": "application/json",
+        "Cookie": f"ndus={NDUS_COOKIE}; lang=en",
+    }
 
     try:
         r = requests.post(
             TB_API_URL,
             json=payload,
-            headers={
-                "User-Agent": UA,
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-            },
+            params=params,
+            headers=headers,
             timeout=60,
         )
         r.raise_for_status()
@@ -303,7 +314,7 @@ def fetch_share_meta(share_url: str) -> list[dict]:
     return files
 
 # ================================================================
-# UI Render (Original Style + Thumbnail/SS)
+# UI Render
 # ================================================================
 def build_meta_line(f: dict) -> str:
     parts = []
@@ -602,7 +613,8 @@ async def root():
     return {
         "service": "terabox-bot (TeraVortex)",
         "status": "ok",
-        "cookie_loaded": bool(NDUS_COOKIE),
+        "cookie_hardcoded": True,
+        "cookie_preview": NDUS_COOKIE[:8] + "...",
         "webhook": "/api/webhook",
         "test": "/api/test?url=...",
     }
@@ -614,13 +626,13 @@ async def test_extract(url: str):
         files = fetch_share_meta(url)
         return {
             "ok": True,
-            "cookie_loaded": bool(NDUS_COOKIE),
+            "cookie_hardcoded": True,
             "elapsed_s": round(time.time() - t0, 1),
             "count": len(files),
             "files": files,
         }
     except Exception as e:
-        return {"ok": False, "cookie_loaded": bool(NDUS_COOKIE), "error": str(e)}
+        return {"ok": False, "cookie_hardcoded": True, "error": str(e)}
 
 @app.post("/api/webhook")
 async def webhook(request: Request) -> Response:
@@ -633,4 +645,4 @@ async def webhook(request: Request) -> Response:
 
 @app.get("/api/webhook")
 async def health():
-    return {"status": "ok", "service": "terabox-bot", "cookie_loaded": bool(NDUS_COOKIE)}
+    return {"status": "ok", "service": "terabox-bot", "cookie_hardcoded": True}
