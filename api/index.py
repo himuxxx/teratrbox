@@ -1,5 +1,4 @@
-# api/index.py — Terabox -> Telegram Bot
-# UI restored + Thumbnail/SS Preview | Direct API: terabox-dl-pink.vercel.app
+# api/index.py — Terabox -> Telegram Bot (TeraVortex API)
 import os
 import html
 import logging
@@ -7,7 +6,7 @@ import re
 import secrets
 import time
 import asyncio
-from typing import Optional
+from typing import Optional, Any
 
 import requests
 from fastapi import FastAPI, Request, Response
@@ -24,13 +23,14 @@ from aiogram.types import (
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 # ================================================================
-# CONFIG (SOLVER_URL, TB_BASE, TS_SITEKEY বাদ)
+# CONFIG
 # ================================================================
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "")
 
-TB_API_URL = "https://terabox-dl-pink.vercel.app/api"
-TB_API_KEY = "7354"
+TB_API_BASE = "https://teravortex.vercel.app"
+TB_API_URL = f"{TB_API_BASE}/api/resolve"
+TB_QUALITY = 480  # অ্যানোনিমাস সেশনে ৪৮০p সর্বোচ্চ
 
 if not all([BOT_TOKEN, WEBHOOK_SECRET]):
     raise ValueError("Missing BOT_TOKEN or WEBHOOK_SECRET environment variable!")
@@ -49,6 +49,7 @@ TB_HOSTS = (
     "freeterabox.com", "1024tera.com", "momerybox.com", "tibibox.com",
     "terabox.fun", "4funbox.co", "terasharelink.com", "gibibox.com",
     "teraboxshare.com", "teraboxlink.com", "terasharefile.com",
+    "dumbox.com", "terafileshare.com", "teraboxurl.com",
 )
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -95,7 +96,9 @@ def _clip(s: str, n: int = 42) -> str:
     s = s or ""
     return s if len(s) <= n else s[: n - 3] + "…"
 
-def format_size(val) -> str:
+def format_size(val: Any) -> str:
+    if val is None:
+        return "?"
     if isinstance(val, dict):
         if val.get("text"):
             return str(val["text"])
@@ -114,39 +117,17 @@ def format_size(val) -> str:
                 return f"{b:.2f} {unit}"
             b /= 1024
         return f"{b:.2f} PB"
-    if val is not None and str(val).strip():
-        return str(val)
-    return "?"
-
-def format_duration(sec) -> str:
-    try:
-        sec = int(sec)
-        if sec <= 0:
-            return ""
-        h, rem = divmod(sec, 3600)
-        m, s = divmod(rem, 60)
-        if h:
-            return f"{h}:{m:02d}:{s:02d}"
-        return f"{m:02d}:{s:02d}"
-    except Exception:
-        return ""
-
-def format_resolution(res) -> str:
-    if isinstance(res, dict):
-        w = res.get("width")
-        h = res.get("height")
-        if w and h:
-            return f"{w}x{h}"
-    return ""
+    s = str(val).strip()
+    return s if s else "?"
 
 # ================================================================
-# Exact Parser for terabox-dl-pink.vercel.app/api JSON
+# TeraVortex API Parser
 # ================================================================
 def fetch_share_meta(share_url: str) -> list[dict]:
     try:
-        r = requests.get(
+        r = requests.post(
             TB_API_URL,
-            params={"url": share_url, "key": TB_API_KEY},
+            json={"url": share_url, "quality": TB_QUALITY, "dlink": True},
             headers={"User-Agent": UA, "Accept": "application/json"},
             timeout=60,
         )
@@ -156,142 +137,81 @@ def fetch_share_meta(share_url: str) -> list[dict]:
         raise RuntimeError(f"API request failed: {e}") from e
 
     if not isinstance(data, dict):
-        raise RuntimeError("Invalid API response format")
+        raise RuntimeError("Invalid API response")
 
-    if data.get("status") and str(data.get("status")).lower() != "success":
-        raise RuntimeError(data.get("message") or f"API status: {data.get('status')}")
+    status = data.get("status")
+    if status and status != 200:
+        msg = data.get("error") or data.get("message") or f"API status: {status}"
+        raise RuntimeError(str(msg))
 
-    root_dl = data.get("download") if isinstance(data.get("download"), dict) else {}
-    root_file = data.get("file") if isinstance(data.get("file"), dict) else {}
-    root_thumbs = data.get("thumbnails") if isinstance(data.get("thumbnails"), dict) else {}
+    # TeraVortex রেসপন্সে ফাইল লিস্ট "files" অ্যারেতে থাকতে পারে, অথবা একক ফাইল "file" অবজেক্টে
+    raw_files = data.get("files")
+    if not isinstance(raw_files, list) or not raw_files:
+        # একক ফাইল হলে file অবজেক্টকে লিস্টে রূপান্তর
+        single = data.get("file")
+        if isinstance(single, dict):
+            raw_files = [single]
+        else:
+            raise RuntimeError("No file data found in API response")
 
-    root_direct = root_dl.get("direct_url")
-    root_fast = root_dl.get("fast_download_url")
-    root_thumb = root_thumbs.get("large") or root_thumbs.get("medium") or root_thumbs.get("small")
+    proxy = data.get("proxy") if isinstance(data.get("proxy"), dict) else {}
+    stream_obj = data.get("stream") if isinstance(data.get("stream"), dict) else {}
+
+    playlist_proxy = proxy.get("playlist") or stream_obj.get("playlist_proxy")
+    download_proxy = proxy.get("download") or stream_obj.get("download_proxy")
+    root_download = data.get("download_url")
 
     files: list[dict] = []
-    raw_files = data.get("files")
+    for item in raw_files:
+        if not isinstance(item, dict):
+            continue
 
-    if isinstance(raw_files, list) and raw_files:
-        for item in raw_files:
-            if not isinstance(item, dict):
-                continue
+        name = item.get("name") or item.get("filename") or "unknown"
+        size = format_size(item.get("size_human") or item.get("size"))
+        duration = item.get("duration_hms") or ""
+        w, h = item.get("width"), item.get("height")
+        res = f"{w}x{h}" if (w and h) else ""
 
-            dld = item.get("download") if isinstance(item.get("download"), dict) else root_dl
-            thumbs = item.get("thumbnails") if isinstance(item.get("thumbnails"), dict) else root_thumbs
+        # থাম্বনেইল
+        thumbs = item.get("thumbnails") if isinstance(item.get("thumbnails"), dict) else {}
+        thumb = (
+            thumbs.get("large") or thumbs.get("medium") or thumbs.get("small")
+            or thumbs.get("icon") or ""
+        )
 
-            name = (
-                item.get("name")
-                or root_file.get("name")
-                or data.get("title")
-                or "unknown"
-            )
-            size = format_size(item.get("size") or data.get("total_size") or root_file.get("size"))
-            duration = format_duration(item.get("duration") or root_file.get("duration"))
-            resolution = format_resolution(item.get("resolution") or root_file.get("resolution"))
+        # লিংক ম্যাপিং
+        # 🔵 Download: download_url (যদি থাকে) -> proxy.download
+        dl = item.get("download_url") or root_download or download_proxy or "N/A"
+        # 🔴 Stream: proxy.playlist -> stream.playlist_proxy
+        st = playlist_proxy or stream_obj.get("playlist_proxy") or "N/A"
 
-            # 🔵 Download: fast_download_url (forces proxy download) fallback direct_url
-            dl = dld.get("fast_download_url") or dld.get("direct_url") or root_fast or root_direct
-            # 🔴 Stream: direct_url fallback fast_download_url
-            st = dld.get("direct_url") or dld.get("fast_download_url") or root_direct or root_fast
-            # 🖼️ Thumbnail / SS
-            thumb = thumbs.get("large") or thumbs.get("medium") or thumbs.get("small") or root_thumb
-
-            files.append({
-                "name": name,
-                "size": size,
-                "duration": duration,
-                "resolution": resolution,
-                "direct": dl or "N/A",
-                "stream": st or dl or "N/A",
-                "thumb": thumb or "",
-            })
-    else:
-        # Single file fallback
-        name = root_file.get("name") or data.get("title") or "unknown"
-        size = format_size(data.get("total_size") or root_file.get("size"))
-        duration = format_duration(root_file.get("duration"))
-        resolution = format_resolution(root_file.get("resolution"))
-        dl = root_fast or root_direct
-        st = root_direct or root_fast
-        if dl or st:
-            files.append({
-                "name": name,
-                "size": size,
-                "duration": duration,
-                "resolution": resolution,
-                "direct": dl or st or "N/A",
-                "stream": st or dl or "N/A",
-                "thumb": root_thumb or "",
-            })
+        files.append({
+            "name": name,
+            "size": size,
+            "duration": duration,
+            "resolution": res,
+            "direct": dl,
+            "stream": st,
+            "thumb": thumb,
+        })
 
     if not files:
-        raise RuntimeError("No download/stream link found in API response")
+        raise RuntimeError("No files extracted")
 
     return files
 
 # ================================================================
-# Render UI (Original Style + SS Thumbnail)
+# UI Render (Original Style)
 # ================================================================
 def build_meta_line(f: dict) -> str:
     parts = []
     if f.get("size") and f["size"] != "?":
         parts.append(str(f["size"]))
     if f.get("duration"):
-        parts.append(f['duration'])
+        parts.append(str(f["duration"]))
     if f.get("resolution"):
-        parts.append(f['resolution'])
+        parts.append(str(f["resolution"]))
     return " · ".join(parts) if parts else "?"
-
-def render_single_file_card(f: dict, index: int, total: int) -> tuple[str, InlineKeyboardMarkup]:
-    name = f.get("name") or "unknown"
-    dl = f.get("direct") or ""
-    st = f.get("stream") or ""
-
-    chips = []
-    if dl and dl != "N/A":
-        chips.append("🔵 Download")
-    if st and st != "N/A":
-        chips.append("🔴 Stream")
-    chip_line = " · ".join(chips) if chips else "No links"
-
-    meta = build_meta_line(f)
-
-    lines = [
-        "🔥 <b>T E R A B O X - B O T</b> 🔥",
-        "",
-        f"{file_icon(name)} <b>{html.escape(_clip(name, 48))}</b>",
-        f"<blockquote>📦 {html.escape(meta)}\n{chip_line}</blockquote>",
-        "",
-        f"<blockquote>📁 Total: {total} file{'s' if total != 1 else ''} · Page {index}/{total}</blockquote>",
-    ]
-
-    kb = InlineKeyboardBuilder()
-    row1 = []
-    if dl and dl != "N/A":
-        row1.append(InlineKeyboardButton(text="🔵 Download", url=dl))
-    if st and st != "N/A":
-        row1.append(InlineKeyboardButton(text="🔴 Stream", url=st))
-    if row1:
-        kb.row(*row1)
-
-    row2 = []
-    if dl and dl != "N/A":
-        tok = secrets.token_hex(6)
-        COPY_CACHE[tok] = dl
-        row2.append(InlineKeyboardButton(text="📋 Copy DL", callback_data=f"copy:{tok}"))
-    if st and st != "N/A":
-        tok = secrets.token_hex(6)
-        COPY_CACHE[tok] = st
-        row2.append(InlineKeyboardButton(text="📋 Copy Stream", callback_data=f"copy:{tok}"))
-    if row2:
-        kb.row(*row2)
-
-    if len(COPY_CACHE) > 1000:
-        for k in list(COPY_CACHE.keys())[:200]:
-            COPY_CACHE.pop(k, None)
-
-    return "\n".join(lines), kb.as_markup()
 
 def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
     pages = max(1, (total + CHUNK - 1) // CHUNK)
@@ -346,6 +266,51 @@ def render_chunk(chunk, offset, total) -> tuple[str, InlineKeyboardMarkup]:
 
     return "\n".join(lines), kb.as_markup()
 
+def render_single_file_card(f: dict, index: int, total: int) -> tuple[str, InlineKeyboardMarkup]:
+    name = f.get("name") or "unknown"
+    dl = f.get("direct") or ""
+    st = f.get("stream") or ""
+    meta = build_meta_line(f)
+
+    chips = []
+    if dl and dl != "N/A":
+        chips.append("🔵 Download")
+    if st and st != "N/A":
+        chips.append("🔴 Stream")
+    chip_line = " · ".join(chips) if chips else "No links"
+
+    lines = [
+        "🔥 <b>T E R A B O X - B O T</b> 🔥",
+        "",
+        f"{file_icon(name)} <b>{html.escape(_clip(name, 48))}</b>",
+        f"<blockquote>📦 {html.escape(meta)}\n{chip_line}</blockquote>",
+        "",
+        f"<blockquote>📁 Total: {total} file{'s' if total != 1 else ''} · Page {index}/{total}</blockquote>",
+    ]
+
+    kb = InlineKeyboardBuilder()
+    row1 = []
+    if dl and dl != "N/A":
+        row1.append(InlineKeyboardButton(text="🔵 Download", url=dl))
+    if st and st != "N/A":
+        row1.append(InlineKeyboardButton(text="🔴 Stream", url=st))
+    if row1:
+        kb.row(*row1)
+
+    row2 = []
+    if dl and dl != "N/A":
+        tok = secrets.token_hex(6)
+        COPY_CACHE[tok] = dl
+        row2.append(InlineKeyboardButton(text="📋 Copy DL", callback_data=f"copy:{tok}"))
+    if st and st != "N/A":
+        tok = secrets.token_hex(6)
+        COPY_CACHE[tok] = st
+        row2.append(InlineKeyboardButton(text="📋 Copy Stream", callback_data=f"copy:{tok}"))
+    if row2:
+        kb.row(*row2)
+
+    return "\n".join(lines), kb.as_markup()
+
 # ================================================================
 # Aiogram Setup
 # ================================================================
@@ -360,7 +325,8 @@ HELP_TEXT = (
     "2️⃣ Paste it here in the chat.\n"
     "3️⃣ Wait for extraction...\n"
     "4️⃣ Use 🔵 <b>Download</b> or 🔴 <b>Stream</b> buttons.\n\n"
-    "⚠️ <i>Note: Links are session-bound and expire in ~8h.</i>"
+    "⚠️ <i>Note: Anonymous access gives ~30s preview and 480p stream. "
+    "Full download requires a signed-in cookie on the server.</i>"
 )
 
 @router.message(CommandStart())
@@ -487,7 +453,7 @@ async def on_text(msg: Message):
 
     total = len(files)
 
-    # 🖼️ Single file or per-file photo card with SS (Thumbnail) if available
+    # একক ফাইল: ছবিসহ কার্ড
     if total == 1:
         f = files[0]
         caption, kb = render_single_file_card(f, 1, total)
@@ -516,7 +482,7 @@ async def on_text(msg: Message):
                 LOG.exception("send failed: %s", e)
         return
 
-    # Folder / multiple files: try photo card per file (up to 10), else chunk text
+    # মাল্টিপল ফাইল (≤10): প্রতিটির জন্য কার্ড
     if total <= 10:
         for idx, f in enumerate(files, start=1):
             caption, kb = render_single_file_card(f, idx, total)
@@ -546,7 +512,7 @@ async def on_text(msg: Message):
                     break
         return
 
-    # Large folder -> chunked text
+    # বড় ফোল্ডার: চাঙ্ক করা টেক্সট
     for start in range(0, total, CHUNK):
         chunk = files[start:start + CHUNK]
         text, kb = render_chunk(chunk, start, total)
@@ -569,7 +535,7 @@ app = FastAPI()
 @app.get("/")
 async def root():
     return {
-        "service": "terabox-bot",
+        "service": "terabox-bot (TeraVortex)",
         "status": "ok",
         "webhook": "/api/webhook",
         "test": "/api/test?url=...",
